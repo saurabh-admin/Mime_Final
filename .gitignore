@@ -1,0 +1,112 @@
+# ============================================
+# MIME Trading System - .gitignore
+# ============================================
+
+# ---------- SECRETS & CREDENTIALS ----------
+.env
+.env.local
+.env.production
+.env.*.local
+*.pem
+*.key
+*.crt
+secrets/
+credentials/
+
+# ---------- PYTHON ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+*.whl
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# ---------- ML MODELS & DATA ----------
+models/*.pt
+models/*.pth
+models/*.h5
+models/*.pkl
+models/*.joblib
+models/*.onnx
+models/*.safetensors
+!models/.gitkeep
+!models/README.md
+
+# Data files
+data/
+*.csv
+*.parquet
+*.feather
+*.hdf5
+!requirements.txt
+
+# ---------- TRADING SPECIFIC ----------
+trade_logs/
+live_data/
+backtest_results/
+*.db
+*.sqlite3
+portfolio_state.json
+positions.json
+orders.json
+
+# ---------- LOGS ----------
+logs/
+*.log
+*.log.*
+
+# ---------- IDE & EDITORS ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
+*.sublime-project
+*.sublime-workspace
+
+# ---------- OS FILES ----------
+.DS_Store
+.DS_Store?
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# ---------- DOCKER ----------
+.docker/
+docker-compose.override.yml
+
+# ---------- TESTING ----------
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.tox/
+coverage.xml
+*.cover
+
+# ---------- JUPYTER ----------
+.ipynb_checkpoints/
+*.ipynb
+
+# ---------- MISC ----------
+*.bak
+*.tmp
+*.temp
+.cache/
+Mime-fixed.zip

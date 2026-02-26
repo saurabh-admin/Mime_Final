@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+requests
+yfinance
+pandas
+numpy
+scipy
+scikit-learn
+torch
+apscheduler>=3.10
+pyarrow
