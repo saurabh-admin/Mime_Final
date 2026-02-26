@@ -23,7 +23,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 
 echo.
 echo Step 4: Installing other dependencies...
-pip install "numpy<2.0" pandas scipy scikit-learn yfinance
+pip install "numpy<2.0" pandas scipy scikit-learn yfinance hmmlearn
 pip install fastapi "uvicorn[standard]" requests "apscheduler>=3.10" pyarrow aiohttp python-dotenv pydantic
 
 echo.

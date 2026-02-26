@@ -481,8 +481,19 @@ def main():
         history.append(log)
         with open(hist_file, 'w') as f: json.dump(history, f, indent=2, default=str)
 
+        # Save stats for daily_signals_v2 Kelly sizing
+        v2_stats = {
+            'avg_wr': result['wr'],
+            'avg_pf': result['pf'],
+            'total_trades': result['trades'],
+            'date': datetime.now().isoformat(),
+        }
+        with open('data_cache/train_v3_results.json', 'w') as f:
+            json.dump(v2_stats, f, indent=2)
+
         print(f"  ✅ Models saved to models_ensemble/")
         print(f"  📁 Training log appended to {hist_file}")
+        print(f"  📁 Kelly stats saved to data_cache/train_v3_results.json")
     else:
         print(f"  ⚠️ New models didn't meet threshold (WR>48%, PF>1.0, Trades>50)")
         print(f"     Keeping previous models in models_ensemble/")
