@@ -1,0 +1,142 @@
+{
+  "RELIANCE.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 7.49,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "HDFCBANK.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 10.01,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "ICICIBANK.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 10.85,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "INFY.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 9.42,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "TCS.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 7.01,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "SBIN.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 14.4,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "BHARTIARTL.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 7.03,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "KOTAKBANK.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 10.87,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "LT.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 12.67,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "SUNPHARMA.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 10.09,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "BAJFINANCE.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 10.63,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "AXISBANK.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 9.03,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "M&M.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 7.95,
+    "zero_volume_days": 3,
+    "pass": true
+  },
+  "HCLTECH.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 8.84,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "WIPRO.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 9.22,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "TATASTEEL.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 12.61,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "HINDALCO.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 12.42,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "ITC.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 9.71,
+    "zero_volume_days": 1,
+    "pass": true
+  },
+  "MARUTI.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 8.75,
+    "zero_volume_days": 2,
+    "pass": true
+  },
+  "DRREDDY.NS": {
+    "days": 1237,
+    "gaps": 0,
+    "max_daily_pct": 10.49,
+    "zero_volume_days": 2,
+    "pass": true
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "momentum_20d": 0.0,
+  "mean_reversion_z": 0.0,
+  "vol_regime": 0.0,
+  "volume_confirm": 0.0,
+  "hurst": 0.0,
+  "cross_asset_rotation": 0.0,
+  "vix_regime": 0.0,
+  "calendar_effect": 0.0,
+  "dist_52w_high": 0.0,
+  "sector_relative_strength": 0.0
+}

@@ -1,0 +1,36 @@
+{
+  "stocks": [
+    "RELIANCE.NS",
+    "HDFCBANK.NS",
+    "ICICIBANK.NS",
+    "INFY.NS",
+    "TCS.NS",
+    "SBIN.NS",
+    "BHARTIARTL.NS",
+    "KOTAKBANK.NS",
+    "LT.NS",
+    "SUNPHARMA.NS",
+    "BAJFINANCE.NS",
+    "AXISBANK.NS",
+    "M&M.NS",
+    "HCLTECH.NS",
+    "WIPRO.NS",
+    "TATASTEEL.NS",
+    "HINDALCO.NS",
+    "ITC.NS",
+    "MARUTI.NS",
+    "DRREDDY.NS"
+  ],
+  "cross_assets": [
+    "^NSEI",
+    "^NSEBANK",
+    "^INDIAVIX",
+    "^CNXIT",
+    "^CNXPHARMA",
+    "GC=F",
+    "^GSPC",
+    "USDINR=X"
+  ],
+  "total_stocks": 20,
+  "download_date": "2026-02-26T11:55:25.989073"
+}

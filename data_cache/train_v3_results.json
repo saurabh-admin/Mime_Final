@@ -1,0 +1,13 @@
+{
+  "avg_wr": 56.35972654620149,
+  "avg_pf": 1.618975066033996,
+  "total_trades": 31157,
+  "unanimous_wr": 57.8,
+  "regime_wr": {
+    "BULL": 0.853,
+    "SIDEWAYS": 0.458,
+    "BEAR": 0.308
+  },
+  "train_universe": 154,
+  "date": "2026-02-28T18:19:41.348448"
+}
