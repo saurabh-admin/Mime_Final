@@ -2,7 +2,7 @@
 """
 daily_signals_v2.py — FULL MIME V8 Pipeline
 
-Integrates ALL 11 gates from AetherNEXUS v4.1:
+Integrates ALL 12 gates from AetherNEXUS v4.1:
   Gate 1-2:  Trained Neural Net Ensemble (3 A2C models)
   Gate 3:    Regime Detection (HMM or statistical fallback)
   Gate 4:    GARCH Volatility Forecasting + VRP
@@ -11,10 +11,18 @@ Integrates ALL 11 gates from AetherNEXUS v4.1:
   Gate 9:    Kelly Criterion Position Sizing
   Gate 10:   MacroGuard v3.5 (6 global risk gates)
   Gate 11:   ADWIN Drift Detection
+  Gate 12:   News Intelligence Engine (policy/trade/conflict/sentiment)
+
+Models trained on 154 NSE stocks (NIFTY50 + NEXT50 + MIDCAP).
+Signals generated on full 154-stock universe by default.
 
 Usage:
-    python daily_signals_v2.py              # Full analysis
-    python daily_signals_v2.py --quick      # Signals only
+    python daily_signals_v2.py                # All 154 stocks (default)
+    python daily_signals_v2.py --nifty50      # NIFTY50 only (34 stocks)
+    python daily_signals_v2.py --extended     # NIFTY50 + NEXT50 (90 stocks)
+    python daily_signals_v2.py --options      # NIFTY + BANKNIFTY + equity options
+    python daily_signals_v2.py --news         # News intelligence scan only
+    python daily_signals_v2.py --quick        # Signals only, less detail
 """
 
 import numpy as np
@@ -29,6 +37,10 @@ import json
 import os
 import sys
 import warnings
+try:
+    from scipy.stats import norm as _norm
+except ImportError:
+    _norm = None  # Options mode will warn if missing
 warnings.filterwarnings('ignore')
 
 # Optional: HMM regime detector
@@ -37,6 +49,13 @@ try:
     HAS_HMM = True
 except ImportError:
     HAS_HMM = False
+
+# Gate 12: News Intelligence Engine
+try:
+    from news_intelligence import NewsIntelligenceEngine, integrate_with_macroguard
+    HAS_NEWS_INTEL = True
+except ImportError:
+    HAS_NEWS_INTEL = False
 
 # ============================================================
 # CONFIGURATION
@@ -54,6 +73,82 @@ NIFTY50 = [
     'JSWSTEEL.NS', 'ONGC.NS', 'COALINDIA.NS', 'TECHM.NS',
 ]
 
+NIFTY_NEXT50 = [
+    'ADANIPORTS.NS', 'ADANIGREEN.NS', 'AMBUJACEM.NS', 'BANKBARODA.NS',
+    'BERGEPAINT.NS', 'BOSCHLTD.NS', 'BRITANNIA.NS', 'CHOLAFIN.NS',
+    'COLPAL.NS', 'DABUR.NS', 'DLF.NS', 'EICHERMOT.NS',
+    'GAIL.NS', 'GODREJCP.NS', 'GRASIM.NS', 'HAL.NS',
+    'HDFCAMC.NS', 'HEROMOTOCO.NS', 'HINDALCO.NS', 'HINDPETRO.NS',
+    'ICICIPRULI.NS', 'ICICIGI.NS', 'INDHOTEL.NS', 'INDUSINDBK.NS',
+    'IOC.NS', 'IRCTC.NS', 'JINDALSTEL.NS', 'JSWENERGY.NS',
+    'LTIM.NS', 'LUPIN.NS', 'MARICO.NS', 'MAXHEALTH.NS',
+    'MCDOWELL-N.NS', 'MOTHERSON.NS', 'NAUKRI.NS', 'NHPC.NS',
+    'NMDC.NS', 'OBEROIRLTY.NS', 'OFSS.NS', 'PEL.NS',
+    'PERSISTENT.NS', 'PIDILITIND.NS', 'PNB.NS', 'POLYCAB.NS',
+    'RECLTD.NS', 'SBICARD.NS', 'SBILIFE.NS', 'SHREECEM.NS',
+    'SIEMENS.NS', 'TATACONSUM.NS', 'TATAPOWER.NS', 'TATAMOTORS.NS',
+    'TORNTPHARM.NS', 'TRENT.NS', 'VEDL.NS', 'ZYDUSLIFE.NS',
+]
+
+MIDCAP = [
+    'ABB.NS', 'ACC.NS', 'AUROPHARMA.NS', 'BALKRISIND.NS',
+    'BANDHANBNK.NS', 'BEL.NS', 'BHEL.NS', 'BIOCON.NS',
+    'CANBK.NS', 'CONCOR.NS', 'COFORGE.NS', 'CROMPTON.NS',
+    'CUMMINSIND.NS', 'DEEPAKNTR.NS', 'DELHIVERY.NS', 'DIVISLAB.NS',
+    'DIXON.NS', 'ESCORTS.NS', 'EXIDEIND.NS', 'FEDERALBNK.NS',
+    'FORTIS.NS', 'GLENMARK.NS', 'GMRINFRA.NS', 'GODREJPROP.NS',
+    'HAVELLS.NS', 'IDFCFIRSTB.NS', 'IGL.NS', 'INDUSTOWER.NS',
+    'IPCA.NS', 'IRFC.NS', 'JUBLFOOD.NS', 'LAURUSLABS.NS',
+    'LICHSGFIN.NS', 'LTF.NS', 'LTTS.NS', 'MANAPPURAM.NS',
+    'MFSL.NS', 'MGL.NS', 'MPHASIS.NS', 'MUTHOOTFIN.NS',
+    'NATIONALUM.NS', 'NAVINFLUOR.NS', 'PAGEIND.NS', 'PETRONET.NS',
+    'PIIND.NS', 'PFC.NS', 'PHOENIXLTD.NS', 'PRESTIGE.NS',
+    'PVRINOX.NS', 'RAMCOCEM.NS', 'SAIL.NS', 'SOLARINDS.NS',
+    'SRF.NS', 'SUNDARMFIN.NS', 'SYNGENE.NS', 'TATACHEM.NS',
+    'TATAELXSI.NS', 'TATACOMM.NS', 'THERMAX.NS', 'TORNTPOWER.NS',
+    'TVSMOTOR.NS', 'UBL.NS', 'UNIONBANK.NS', 'VOLTAS.NS',
+]
+
+FULL_UNIVERSE = list(set(NIFTY50 + NIFTY_NEXT50 + MIDCAP))
+
+# F&O lot sizes (NSE, updated periodically — verify at nseindia.com)
+FNO_LOT_SIZE = {
+    'RELIANCE.NS': 250, 'TCS.NS': 175, 'HDFCBANK.NS': 550, 'INFY.NS': 400,
+    'ICICIBANK.NS': 700, 'HINDUNILVR.NS': 300, 'SBIN.NS': 750, 'BHARTIARTL.NS': 475,
+    'BAJFINANCE.NS': 125, 'ITC.NS': 1600, 'KOTAKBANK.NS': 400, 'LT.NS': 150,
+    'AXISBANK.NS': 625, 'ASIANPAINT.NS': 300, 'MARUTI.NS': 100, 'SUNPHARMA.NS': 300,
+    'WIPRO.NS': 1500, 'HCLTECH.NS': 350, 'NTPC.NS': 2850, 'POWERGRID.NS': 2700,
+    'TITAN.NS': 175, 'ULTRACEMCO.NS': 100, 'ADANIENT.NS': 250, 'NESTLEIND.NS': 50,
+    'M&M.NS': 350, 'BAJAJFINSV.NS': 500, 'DRREDDY.NS': 125, 'CIPLA.NS': 650,
+    'APOLLOHOSP.NS': 125, 'TATASTEEL.NS': 5500, 'JSWSTEEL.NS': 900, 'ONGC.NS': 3850,
+    'COALINDIA.NS': 2100, 'TECHM.NS': 600, 'TATAMOTORS.NS': 1125, 'HINDALCO.NS': 1075,
+    'ADANIPORTS.NS': 500, 'GRASIM.NS': 250, 'BAJAJ-AUTO.NS': 75, 'HEROMOTOCO.NS': 150,
+    'EICHERMOT.NS': 150, 'INDUSINDBK.NS': 500, 'VEDL.NS': 1550, 'DLF.NS': 825,
+    'TRENT.NS': 100, 'TATACONSUM.NS': 675, 'BRITANNIA.NS': 100, 'PIDILITIND.NS': 250,
+    'DABUR.NS': 1250, 'BERGEPAINT.NS': 1300, 'CHOLAFIN.NS': 500, 'HAL.NS': 150,
+    'SIEMENS.NS': 100, 'SBILIFE.NS': 375, 'HDFCAMC.NS': 175, 'POLYCAB.NS': 125,
+    'BANKBARODA.NS': 2925, 'PNB.NS': 6000, 'LUPIN.NS': 425, 'MARICO.NS': 1200,
+    'GODREJCP.NS': 500, 'COLPAL.NS': 275, 'IRCTC.NS': 500, 'HAVELLS.NS': 500,
+    'ABB.NS': 125, 'DIXON.NS': 75, 'VOLTAS.NS': 400, 'TATAPOWER.NS': 1350,
+    'JINDALSTEL.NS': 1000, 'NMDC.NS': 3350, 'RECLTD.NS': 1500,
+    'DIVISLAB.NS': 150, 'AUROPHARMA.NS': 500, 'BIOCON.NS': 2300,
+    'PEL.NS': 550, 'PERSISTENT.NS': 150, 'COFORGE.NS': 100, 'MPHASIS.NS': 250,
+    'LTIM.NS': 150, 'TORNTPHARM.NS': 250, 'MAXHEALTH.NS': 500,
+    'OBEROIRLTY.NS': 375, 'SHREECEM.NS': 25, 'AMBUJACEM.NS': 1000,
+    'PFC.NS': 1500, 'SAIL.NS': 5000, 'BHEL.NS': 2750, 'BEL.NS': 1950,
+    'EXIDEIND.NS': 1200, 'CANBK.NS': 5400, 'FEDERALBNK.NS': 5000,
+    'IDFCFIRSTB.NS': 7500, 'LICHSGFIN.NS': 750, 'MANAPPURAM.NS': 3000,
+    'MUTHOOTFIN.NS': 250, 'JUBLFOOD.NS': 1250, 'SBICARD.NS': 800,
+    'ICICIPRULI.NS': 1050, 'ICICIGI.NS': 250, 'CROMPTON.NS': 1200,
+    'SRF.NS': 250, 'PIIND.NS': 175, 'TATAELXSI.NS': 100, 'LTTS.NS': 100,
+    'PETRONET.NS': 3000, 'IGL.NS': 1375, 'MOTHERSON.NS': 5000,
+    'GAIL.NS': 3850, 'IOC.NS': 4875, 'HINDPETRO.NS': 1800,
+    'GODREJPROP.NS': 250, 'ACC.NS': 250, 'FORTIS.NS': 1000,
+    'LAURUSLABS.NS': 1100, 'TATACHEM.NS': 500, 'ZYDUSLIFE.NS': 700,
+    'NAUKRI.NS': 75, 'BOSCHLTD.NS': 25, 'NHPC.NS': 7500,
+    'JSWENERGY.NS': 1100, 'INDUSTOWER.NS': 2100,
+}
+
 CROSS_ASSETS = {
     '^NSEI': 'NIFTY', '^NSEBANK': 'BankNIFTY', '^INDIAVIX': 'VIX',
     'GC=F': 'Gold', '^GSPC': 'S&P500', 'USDINR=X': 'USD/INR',
@@ -61,16 +156,39 @@ CROSS_ASSETS = {
 }
 
 SECTORS = {
-    'Banking': ['HDFCBANK', 'ICICIBANK', 'SBIN', 'KOTAKBANK', 'AXISBANK'],
-    'IT': ['TCS', 'INFY', 'WIPRO', 'HCLTECH', 'TECHM'],
-    'Energy': ['RELIANCE', 'ONGC', 'NTPC', 'POWERGRID', 'COALINDIA', 'ADANIENT'],
-    'Metals': ['TATASTEEL', 'JSWSTEEL'],
-    'Auto': ['MARUTI', 'M&M'],
-    'Pharma': ['SUNPHARMA', 'DRREDDY', 'CIPLA', 'APOLLOHOSP'],
-    'FMCG': ['HINDUNILVR', 'ITC', 'NESTLEIND'],
-    'FinServ': ['BAJFINANCE', 'BAJAJFINSV'],
-    'Infra': ['LT', 'ULTRACEMCO'],
-    'Consumer': ['TITAN', 'ASIANPAINT'],
+    'Banking': ['HDFCBANK', 'ICICIBANK', 'SBIN', 'KOTAKBANK', 'AXISBANK',
+                'BANKBARODA', 'INDUSINDBK', 'PNB', 'CANBK', 'FEDERALBNK',
+                'IDFCFIRSTB', 'UNIONBANK', 'BANDHANBNK'],
+    'IT': ['TCS', 'INFY', 'WIPRO', 'HCLTECH', 'TECHM',
+           'LTIM', 'LTTS', 'PERSISTENT', 'COFORGE', 'MPHASIS',
+           'NAUKRI', 'OFSS', 'TATAELXSI', 'TATACOMM'],
+    'Energy': ['RELIANCE', 'ONGC', 'NTPC', 'POWERGRID', 'COALINDIA', 'ADANIENT',
+               'GAIL', 'IOC', 'HINDPETRO', 'TATAPOWER', 'NHPC', 'JSWENERGY',
+               'ADANIGREEN', 'PETRONET', 'IGL', 'MGL', 'IRFC', 'TORNTPOWER'],
+    'Metals': ['TATASTEEL', 'JSWSTEEL', 'HINDALCO', 'VEDL', 'JINDALSTEL',
+               'NMDC', 'SAIL', 'NATIONALUM'],
+    'Auto': ['MARUTI', 'M&M', 'TATAMOTORS', 'EICHERMOT', 'HEROMOTOCO',
+             'MOTHERSON', 'TVSMOTOR', 'ESCORTS', 'BALKRISIND', 'EXIDEIND', 'BOSCHLTD'],
+    'Pharma': ['SUNPHARMA', 'DRREDDY', 'CIPLA', 'APOLLOHOSP', 'LUPIN', 'TORNTPHARM',
+               'MAXHEALTH', 'ZYDUSLIFE', 'BIOCON', 'DIVISLAB', 'AUROPHARMA',
+               'GLENMARK', 'IPCA', 'LAURUSLABS', 'SYNGENE', 'FORTIS'],
+    'FMCG': ['HINDUNILVR', 'ITC', 'NESTLEIND', 'BRITANNIA', 'DABUR',
+             'COLPAL', 'GODREJCP', 'MARICO', 'TATACONSUM', 'MCDOWELL-N',
+             'UBL', 'PAGEIND'],
+    'FinServ': ['BAJFINANCE', 'BAJAJFINSV', 'CHOLAFIN', 'HDFCAMC',
+                'ICICIPRULI', 'ICICIGI', 'SBICARD', 'SBILIFE', 'PEL',
+                'MUTHOOTFIN', 'RECLTD', 'MANAPPURAM', 'LICHSGFIN', 'LTF',
+                'MFSL', 'SUNDARMFIN', 'PFC'],
+    'Infra': ['LT', 'ULTRACEMCO', 'ADANIPORTS', 'AMBUJACEM', 'DLF', 'OBEROIRLTY',
+              'SHREECEM', 'GODREJPROP', 'PRESTIGE', 'GRASIM', 'ACC', 'RAMCOCEM',
+              'GMRINFRA', 'CONCOR', 'PHOENIXLTD', 'BHEL'],
+    'Consumer': ['TITAN', 'ASIANPAINT', 'BERGEPAINT', 'PIDILITIND', 'HAVELLS',
+                 'TRENT', 'POLYCAB', 'SIEMENS', 'ABB', 'DIXON', 'VOLTAS',
+                 'CROMPTON', 'JUBLFOOD', 'PVRINOX', 'THERMAX', 'CUMMINSIND'],
+    'Chemicals': ['SRF', 'PIIND', 'NAVINFLUOR', 'DEEPAKNTR', 'TATACHEM', 'SOLARINDS'],
+    'Defence': ['HAL', 'BEL'],
+    'Telecom': ['BHARTIARTL', 'INDHOTEL', 'INDUSTOWER'],
+    'Travel': ['IRCTC', 'DELHIVERY'],
 }
 
 STOCK_SECTOR = {}
@@ -626,6 +744,10 @@ SECTOR_PROXY = {
     'FinServ':  [('^GSPC', 0.50), ('^GDAXI', 0.30), ('GC=F', 0.20)],
     'Infra':    [('^GSPC', 0.40), ('GC=F', 0.30), ('^GDAXI', 0.30)],
     'Consumer': [('^GSPC', 0.50), ('^GDAXI', 0.30), ('^N225', 0.20)],
+    'Defence':  [('^GSPC', 0.40), ('^GDAXI', 0.30), ('^N225', 0.30)],
+    'Telecom':  [('^GSPC', 0.45), ('^IXIC', 0.30), ('^GDAXI', 0.25)],
+    'Travel':   [('^GSPC', 0.40), ('^N225', 0.30), ('^GDAXI', 0.30)],
+    'Chemicals':[('^GSPC', 0.35), ('GC=F', 0.30), ('^GDAXI', 0.20), ('^N225', 0.15)],
 }
 
 class MacroGuard:
@@ -869,14 +991,834 @@ def compute_atr(df, period=20):
 # MAIN PIPELINE
 # ============================================================
 
+# ============================================================
+# OPTIONS-ONLY ENGINE
+# ============================================================
+
+def _bsm_price(S, K, T, r, sigma, opt_type='CE'):
+    """Black-Scholes option price"""
+    if T <= 0: return max(0, (S - K) if opt_type == 'CE' else (K - S))
+    d1 = (np.log(S/K) + (r + 0.5*sigma**2)*T) / (sigma*np.sqrt(T))
+    d2 = d1 - sigma * np.sqrt(T)
+    if opt_type == 'CE':
+        return S * _norm.cdf(d1) - K * np.exp(-r*T) * _norm.cdf(d2)
+    else:
+        return K * np.exp(-r*T) * _norm.cdf(-d2) - S * _norm.cdf(-d1)
+
+def _bsm_greeks(S, K, T, r, sigma, opt_type='CE'):
+    """Compute delta, gamma, theta, vega for an option"""
+    if T <= 0:
+        itm = (S > K) if opt_type == 'CE' else (K > S)
+        return {'delta': (1.0 if itm else 0.0) * (1 if opt_type=='CE' else -1),
+                'gamma': 0.0, 'theta': 0.0, 'vega': 0.0,
+                'price': max(0, (S-K) if opt_type=='CE' else (K-S))}
+    d1 = (np.log(S/K) + (r + 0.5*sigma**2)*T) / (sigma*np.sqrt(T))
+    d2 = d1 - sigma * np.sqrt(T)
+    pdf_d1 = _norm.pdf(d1)
+    price = _bsm_price(S, K, T, r, sigma, opt_type)
+
+    gamma = pdf_d1 / (S * sigma * np.sqrt(T))
+    vega = S * pdf_d1 * np.sqrt(T) / 100  # per 1% vol change
+
+    if opt_type == 'CE':
+        delta = _norm.cdf(d1)
+        theta = (-(S * pdf_d1 * sigma)/(2*np.sqrt(T)) - r*K*np.exp(-r*T)*_norm.cdf(d2)) / 365
+    else:
+        delta = _norm.cdf(d1) - 1
+        theta = (-(S * pdf_d1 * sigma)/(2*np.sqrt(T)) + r*K*np.exp(-r*T)*_norm.cdf(-d2)) / 365
+
+    return {'price': round(price, 2), 'delta': round(delta, 3), 'gamma': round(gamma, 5),
+            'theta': round(theta, 2), 'vega': round(vega, 2)}
+
+
+def _strategy_pnl(legs, spot_range, lot_size=75):
+    """Compute P&L for a multi-leg option strategy across spot range"""
+    rows = []
+    for spot_at_exp in spot_range:
+        total = 0
+        for leg in legs:
+            K, otype, action, premium = leg['strike'], leg['type'], leg['action'], leg['premium']
+            if otype == 'CE':
+                intrinsic = max(0, spot_at_exp - K)
+            else:
+                intrinsic = max(0, K - spot_at_exp)
+            if action == 'SELL':
+                total += (premium - intrinsic) * lot_size
+            else:
+                total += (intrinsic - premium) * lot_size
+        rows.append({'spot': spot_at_exp, 'pnl': total})
+    return rows
+
+
+def stock_options_recommendation(symbol, price, signal, atr, confidence,
+                                  vix_val=14.0, kelly_pct=0.0, account=500000):
+    """
+    Generate options trade recommendations for individual stocks.
+    Returns list of strategy dicts or empty if not F&O eligible.
+    """
+    if _norm is None:
+        return []
+
+    lot_size = FNO_LOT_SIZE.get(symbol)
+    if not lot_size:
+        return []  # Not F&O eligible
+
+    R = 0.07  # Risk-free rate
+    # Estimate stock IV from VIX + beta adjustment (stock vol ≈ 1.2-1.5x index vol)
+    stock_iv = vix_val * 1.3  # Rough estimate, could be refined
+    sigma = stock_iv / 100
+
+    # Round strike to nearest suitable level
+    if price > 5000:
+        strike_step = 100
+    elif price > 1000:
+        strike_step = 50
+    elif price > 500:
+        strike_step = 20
+    elif price > 100:
+        strike_step = 10
+    else:
+        strike_step = 5
+
+    atm = round(price / strike_step) * strike_step
+
+    # DTE — next weekly Thursday
+    today = datetime.now()
+    days_to_thu = (3 - today.weekday()) % 7
+    if days_to_thu == 0 and today.hour >= 15:
+        days_to_thu = 7
+    dte = max(1, days_to_thu)
+    T = dte / 365
+
+    # Monthly DTE
+    import calendar
+    last_day = calendar.monthrange(today.year, today.month)[1]
+    last_date = datetime(today.year, today.month, last_day)
+    while last_date.weekday() != 3:
+        last_date -= timedelta(days=1)
+    dte_monthly = max(1, (last_date - today).days)
+    if dte_monthly < 3:
+        nm = today.month + 1
+        ny = today.year + (nm > 12)
+        nm = nm if nm <= 12 else nm - 12
+        last_day = calendar.monthrange(ny, nm)[1]
+        last_date = datetime(ny, nm, last_day)
+        while last_date.weekday() != 3:
+            last_date -= timedelta(days=1)
+        dte_monthly = max(1, (last_date - today).days)
+    T_m = dte_monthly / 365
+
+    strategies = []
+    clean_sym = symbol.replace('.NS', '')
+
+    if 'BUY' in signal:
+        # === BUY Signal → Bullish Options ===
+
+        # Strategy 1: Bull Call Spread (defined risk, lower cost)
+        buy_strike = atm
+        sell_strike = atm + 2 * strike_step
+        buy_prem = _bsm_price(price, buy_strike, T_m, R, sigma, 'CE')
+        sell_prem = _bsm_price(price, sell_strike, T_m, R, sigma, 'CE')
+        net_debit = buy_prem - sell_prem
+        max_profit = (sell_strike - buy_strike) - net_debit
+        lot_cost = net_debit * lot_size
+
+        strategies.append({
+            'type': 'Bull Call Spread',
+            'symbol': clean_sym,
+            'legs': f"Buy {buy_strike} CE + Sell {sell_strike} CE",
+            'expiry': f"Monthly ({dte_monthly} DTE)",
+            'net_debit': round(net_debit, 2),
+            'max_profit': round(max_profit, 2),
+            'max_loss': round(net_debit, 2),
+            'lot_size': lot_size,
+            'lot_cost': round(lot_cost, 0),
+            'breakeven': round(buy_strike + net_debit, 2),
+            'risk_reward': round(max_profit / net_debit, 2) if net_debit > 0 else 0,
+            'risk_level': 'LOW',
+        })
+
+        # Strategy 2: Long Call (higher risk, unlimited upside)
+        otm_strike = atm + strike_step  # Slightly OTM
+        call_prem = _bsm_price(price, otm_strike, T_m, R, sigma, 'CE')
+        greeks = _bsm_greeks(price, otm_strike, T_m, R, sigma, 'CE')
+
+        strategies.append({
+            'type': 'Long Call',
+            'symbol': clean_sym,
+            'legs': f"Buy {otm_strike} CE",
+            'expiry': f"Monthly ({dte_monthly} DTE)",
+            'net_debit': round(call_prem, 2),
+            'max_profit': 'Unlimited',
+            'max_loss': round(call_prem, 2),
+            'lot_size': lot_size,
+            'lot_cost': round(call_prem * lot_size, 0),
+            'breakeven': round(otm_strike + call_prem, 2),
+            'delta': greeks['delta'],
+            'theta': greeks['theta'],
+            'risk_level': 'MEDIUM',
+        })
+
+        # Strategy 3: Sell OTM Put (if high confidence — collect premium)
+        if confidence == 'HIGH':
+            put_strike = atm - 2 * strike_step
+            put_prem = _bsm_price(price, put_strike, T, R, sigma, 'PE')
+            strategies.append({
+                'type': 'Short Put (Cash Secured)',
+                'symbol': clean_sym,
+                'legs': f"Sell {put_strike} PE",
+                'expiry': f"Weekly ({dte} DTE)",
+                'net_credit': round(put_prem, 2),
+                'max_profit': round(put_prem, 2),
+                'max_loss': round(put_strike - put_prem, 2),
+                'lot_size': lot_size,
+                'lot_income': round(put_prem * lot_size, 0),
+                'breakeven': round(put_strike - put_prem, 2),
+                'risk_level': 'HIGH',
+            })
+
+    elif 'SELL' in signal:
+        # === SELL Signal → Bearish Options ===
+
+        # Strategy 1: Bear Put Spread
+        buy_strike = atm
+        sell_strike = atm - 2 * strike_step
+        buy_prem = _bsm_price(price, buy_strike, T_m, R, sigma, 'PE')
+        sell_prem = _bsm_price(price, sell_strike, T_m, R, sigma, 'PE')
+        net_debit = buy_prem - sell_prem
+        max_profit = (buy_strike - sell_strike) - net_debit
+        lot_cost = net_debit * lot_size
+
+        strategies.append({
+            'type': 'Bear Put Spread',
+            'symbol': clean_sym,
+            'legs': f"Buy {buy_strike} PE + Sell {sell_strike} PE",
+            'expiry': f"Monthly ({dte_monthly} DTE)",
+            'net_debit': round(net_debit, 2),
+            'max_profit': round(max_profit, 2),
+            'max_loss': round(net_debit, 2),
+            'lot_size': lot_size,
+            'lot_cost': round(lot_cost, 0),
+            'breakeven': round(buy_strike - net_debit, 2),
+            'risk_reward': round(max_profit / net_debit, 2) if net_debit > 0 else 0,
+            'risk_level': 'LOW',
+        })
+
+        # Strategy 2: Long Put
+        otm_strike = atm - strike_step
+        put_prem = _bsm_price(price, otm_strike, T_m, R, sigma, 'PE')
+        greeks = _bsm_greeks(price, otm_strike, T_m, R, sigma, 'PE')
+
+        strategies.append({
+            'type': 'Long Put',
+            'symbol': clean_sym,
+            'legs': f"Buy {otm_strike} PE",
+            'expiry': f"Monthly ({dte_monthly} DTE)",
+            'net_debit': round(put_prem, 2),
+            'max_profit': round(otm_strike - put_prem, 2),
+            'max_loss': round(put_prem, 2),
+            'lot_size': lot_size,
+            'lot_cost': round(put_prem * lot_size, 0),
+            'breakeven': round(otm_strike - put_prem, 2),
+            'delta': greeks['delta'],
+            'theta': greeks['theta'],
+            'risk_level': 'MEDIUM',
+        })
+
+    return strategies
+
+
+def run_options_analysis(nifty_df, vix_df, garch_result, regime_result, cross_data,
+                         index_name='NIFTY', index_ticker='^NSEI', lot_size=75, strike_step=100):
+    """
+    Comprehensive INDEX options analysis (NIFTY or BANKNIFTY):
+    - INTRADAY-AWARE: fetches live spot + VIX to override stale daily data
+    - VRP + GARCH + Regime → Strategy selection
+    - BSM Greeks for each leg
+    - P&L scenarios at different spot levels
+    - Position sizing with risk limits
+    """
+    if _norm is None:
+        print("  ❌ scipy not installed. Run: python -m pip install scipy")
+        return
+    ACCOUNT = 500000  # Options account size
+    MAX_RISK_PCT = 0.02  # 2% max loss per trade
+    LOT_SIZE = lot_size
+    R = 0.07  # Risk-free rate (India)
+
+    nc = nifty_df['Close'].values.astype(float)
+    prev_close = float(nc[-1])  # This may be yesterday's close
+
+    # === INTRADAY AWARENESS ===
+    # yfinance daily data lags — fetch intraday to get TODAY's price
+    print(f"\n  🔄 Fetching live intraday data for {index_name}...")
+    live_spot = prev_close
+    live_vix = None
+    intraday_move = 0.0
+    intraday_move_pct = 0.0
+
+    try:
+        # Fetch 5-min data for last 2 days to capture today
+        intra_df = flatten_cols(yf.download(index_ticker, period='2d', interval='5m', progress=False))
+        if len(intra_df) > 5:
+            live_spot = float(intra_df['Close'].iloc[-1])
+            print(f"  ✅ Live {index_name}: {live_spot:,.2f}")
+        else:
+            # Try 1d interval as fallback
+            daily_1d = flatten_cols(yf.download(index_ticker, period='5d', interval='1d', progress=False))
+            if len(daily_1d) > 1:
+                live_spot = float(daily_1d['Close'].iloc[-1])
+                print(f"  ✅ {index_name} (latest daily): {live_spot:,.2f}")
+    except Exception as e:
+        print(f"  ⚠️ Intraday fetch failed ({e}), using daily close: {prev_close:,.2f}")
+
+    try:
+        vix_intra = flatten_cols(yf.download('^INDIAVIX', period='2d', interval='5m', progress=False))
+        if len(vix_intra) > 5:
+            live_vix = float(vix_intra['Close'].iloc[-1])
+            print(f"  ✅ Live VIX: {live_vix:.2f}")
+        else:
+            vix_1d = flatten_cols(yf.download('^INDIAVIX', period='5d', interval='1d', progress=False))
+            if len(vix_1d) > 1:
+                live_vix = float(vix_1d['Close'].iloc[-1])
+                print(f"  ✅ VIX (latest daily): {live_vix:.2f}")
+    except:
+        pass
+
+    # Compute intraday move from previous daily close
+    spot = live_spot
+    intraday_move = spot - prev_close
+    intraday_move_pct = (intraday_move / prev_close) * 100
+
+    rl = round(spot / strike_step) * strike_step  # Round to nearest strike step
+
+    # Use live VIX if available, else stale
+    vc = vix_df['Close'].values.astype(float) if vix_df is not None else None
+    iv = live_vix if live_vix is not None else (float(vc[-1]) if vc is not None else 14.0)
+    rv = garch_result['realized_20d'] if garch_result else 14.0
+    garch_fwd = garch_result['garch_forecast'] if garch_result else iv
+
+    vrp = iv - rv
+    dm = spot * (iv/100) / np.sqrt(252)  # Expected daily move
+    wm = dm * np.sqrt(5)  # Expected weekly move
+
+    regime = regime_result.get('regime', 'UNKNOWN')
+    strategy_name = regime_result.get('strategy', 'HOLD')
+
+    # === INTRADAY REGIME OVERRIDE ===
+    # If today's move exceeds 1σ, override the stale regime
+    expected_daily = prev_close * (rv / 100) / np.sqrt(252)
+    sigma_move = abs(intraday_move) / expected_daily if expected_daily > 0 else 0
+
+    intraday_override = None
+    if sigma_move > 2.0:
+        intraday_override = 'CRISIS'
+        print(f"  🔴 INTRADAY OVERRIDE: {intraday_move:+.0f}pts ({intraday_move_pct:+.2f}%) = {sigma_move:.1f}σ → CRISIS")
+    elif sigma_move > 1.5:
+        intraday_override = 'HIGH_VOL' if intraday_move < 0 else 'BREAKOUT'
+        print(f"  🟠 INTRADAY OVERRIDE: {intraday_move:+.0f}pts ({intraday_move_pct:+.2f}%) = {sigma_move:.1f}σ → {intraday_override}")
+    elif sigma_move > 1.0:
+        intraday_override = 'TRENDING'
+        direction = 'BEARISH' if intraday_move < 0 else 'BULLISH'
+        print(f"  🟡 INTRADAY ALERT: {intraday_move:+.0f}pts ({intraday_move_pct:+.2f}%) = {sigma_move:.1f}σ {direction}")
+    else:
+        print(f"  ⚪ Intraday: {intraday_move:+.0f}pts ({intraday_move_pct:+.2f}%) = {sigma_move:.1f}σ (normal)")
+
+    # Apply override
+    if intraday_override:
+        regime = intraday_override
+        print(f"  ⚡ Regime overridden: {regime_result.get('regime','?')} → {regime}")
+
+    # Determine DTE for nearest weekly and monthly
+    today = datetime.now()
+    # Weekly: next Thursday
+    days_to_thu = (3 - today.weekday()) % 7
+    if days_to_thu == 0 and today.hour >= 15: days_to_thu = 7
+    dte_weekly = max(1, days_to_thu)
+    # Monthly: last Thursday of current month
+    import calendar
+    last_day = calendar.monthrange(today.year, today.month)[1]
+    last_date = datetime(today.year, today.month, last_day)
+    while last_date.weekday() != 3:
+        last_date -= timedelta(days=1)
+    dte_monthly = max(1, (last_date - today).days)
+    if dte_monthly < 3:
+        # Use next month
+        nm = today.month + 1
+        ny = today.year + (nm > 12)
+        nm = nm if nm <= 12 else nm - 12
+        last_day = calendar.monthrange(ny, nm)[1]
+        last_date = datetime(ny, nm, last_day)
+        while last_date.weekday() != 3:
+            last_date -= timedelta(days=1)
+        dte_monthly = max(1, (last_date - today).days)
+
+    T_w = dte_weekly / 365
+    T_m = dte_monthly / 365
+    sigma = iv / 100
+
+    print("=" * 78)
+    print(f"🎯 {index_name} OPTIONS ANALYSIS")
+    print(f"   {today.strftime('%Y-%m-%d %H:%M IST')}")
+    print("=" * 78)
+
+    # --- Market Context ---
+    print(f"\n  📊 MARKET CONTEXT")
+    print(f"  {'─'*60}")
+    print(f"  Live Spot:  {spot:,.2f}   (Rounded: {rl})")
+    print(f"  Prev Close: {prev_close:,.2f}   Intraday: {intraday_move:+.0f}pts ({intraday_move_pct:+.2f}%)")
+    print(f"  IV:     {iv:.1f}%    RV(20d): {rv:.1f}%    VRP: {vrp:+.1f}%")
+    print(f"  GARCH:  {garch_fwd:.1f}%")
+    print(f"  Regime: {regime} → {strategy_name}")
+    print(f"  Daily move: ±{dm:.0f} pts    Weekly move: ±{wm:.0f} pts")
+    print(f"  1σ range: {spot-dm:.0f} — {spot+dm:.0f}")
+    print(f"  2σ range: {spot-2*dm:.0f} — {spot+2*dm:.0f}")
+
+    # DTE info
+    print(f"\n  📅 EXPIRY")
+    print(f"  Weekly:  {dte_weekly} DTE   |  Monthly: {dte_monthly} DTE")
+
+    # --- VRP Signal ---
+    print(f"\n  💰 VOLATILITY EDGE")
+    print(f"  {'─'*60}")
+    if vrp > 3:
+        vrp_signal = 'SELL_PREMIUM'
+        print(f"  🟢 STRONG VRP +{vrp:.1f}% — IV overpriced vs realized")
+        print(f"     Sell premium strategies favored (Strangle, Iron Condor)")
+    elif vrp > 1:
+        vrp_signal = 'MILD_SELL'
+        print(f"  🟡 Mild VRP +{vrp:.1f}% — slight edge selling premium")
+        print(f"     Short Strangle or Iron Condor with tight stops")
+    elif vrp > -1:
+        vrp_signal = 'NEUTRAL'
+        print(f"  ⚪ Neutral VRP {vrp:+.1f}% — no clear vol edge")
+        print(f"     Use directional trades or stay flat")
+    else:
+        vrp_signal = 'BUY_PREMIUM'
+        print(f"  🔴 Negative VRP {vrp:+.1f}% — IV cheap vs realized")
+        print(f"     Buy premium strategies favored (Straddle, Strangle buy)")
+
+    # --- Strategy Recommendations ---
+    strategies = []
+
+    # Intraday direction
+    bearish_today = intraday_move_pct < -0.5
+    bullish_today = intraday_move_pct > 0.5
+
+    # Build strategies based on regime + VRP + INTRADAY direction
+    if regime == 'CRISIS':
+        print(f"\n  ⚠️  CRISIS REGIME — hedging only, no new premium selling")
+        # Strategy 1: Protective Put
+        strategies.append({
+            'name': f'Protective Put {rl - 200}',
+            'legs': [{'strike': rl - 200, 'type': 'PE', 'action': 'BUY',
+                       'premium': _bsm_price(spot, rl-200, T_w, R, sigma, 'PE')}],
+            'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+            'bias': 'HEDGE', 'risk_level': 'LOW'
+        })
+        # Strategy 2: Bear Put Spread (directional + capped cost)
+        strategies.append({
+            'name': f'Bear Put Spread {rl}/{rl-300}',
+            'legs': [
+                {'strike': rl, 'type': 'PE', 'action': 'BUY',
+                 'premium': _bsm_price(spot, rl, T_w, R, sigma, 'PE')},
+                {'strike': rl - 300, 'type': 'PE', 'action': 'SELL',
+                 'premium': _bsm_price(spot, rl-300, T_w, R, sigma, 'PE')},
+            ],
+            'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+            'bias': 'BEARISH', 'risk_level': 'LOW'
+        })
+
+    elif regime == 'HIGH_VOL':
+        print(f"\n  🟠 HIGH VOL after big drop — directional + vol strategies")
+        # Strategy 1: Bear Put Spread (ride momentum)
+        strategies.append({
+            'name': f'Bear Put Spread {rl}/{rl-200}',
+            'legs': [
+                {'strike': rl, 'type': 'PE', 'action': 'BUY',
+                 'premium': _bsm_price(spot, rl, T_w, R, sigma, 'PE')},
+                {'strike': rl - 200, 'type': 'PE', 'action': 'SELL',
+                 'premium': _bsm_price(spot, rl-200, T_w, R, sigma, 'PE')},
+            ],
+            'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+            'bias': 'BEARISH', 'risk_level': 'LOW'
+        })
+        # Strategy 2: Long Put (if expecting continuation)
+        strategies.append({
+            'name': f'Long Put {rl-100}',
+            'legs': [
+                {'strike': rl - 100, 'type': 'PE', 'action': 'BUY',
+                 'premium': _bsm_price(spot, rl-100, T_w, R, sigma, 'PE')},
+            ],
+            'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+            'bias': 'BEARISH', 'risk_level': 'MEDIUM'
+        })
+
+    elif regime == 'BREAKOUT':
+        print(f"\n  🟢 BREAKOUT after big rally — momentum strategies")
+        # Strategy 1: Bull Call Spread
+        strategies.append({
+            'name': f'Bull Call Spread {rl}/{rl+200}',
+            'legs': [
+                {'strike': rl, 'type': 'CE', 'action': 'BUY',
+                 'premium': _bsm_price(spot, rl, T_w, R, sigma, 'CE')},
+                {'strike': rl + 200, 'type': 'CE', 'action': 'SELL',
+                 'premium': _bsm_price(spot, rl+200, T_w, R, sigma, 'CE')},
+            ],
+            'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+            'bias': 'BULLISH', 'risk_level': 'LOW'
+        })
+
+    elif regime == 'TRENDING':
+        if bearish_today:
+            print(f"\n  📉 TRENDING BEARISH — directional put strategies")
+            strategies.append({
+                'name': f'Bear Put Spread {rl}/{rl-200}',
+                'legs': [
+                    {'strike': rl, 'type': 'PE', 'action': 'BUY',
+                     'premium': _bsm_price(spot, rl, T_w, R, sigma, 'PE')},
+                    {'strike': rl - 200, 'type': 'PE', 'action': 'SELL',
+                     'premium': _bsm_price(spot, rl-200, T_w, R, sigma, 'PE')},
+                ],
+                'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+                'bias': 'BEARISH', 'risk_level': 'LOW'
+            })
+        else:
+            print(f"\n  📈 TRENDING BULLISH — directional call strategies")
+            strategies.append({
+                'name': f'Bull Call Spread {rl}/{rl+200}',
+                'legs': [
+                    {'strike': rl, 'type': 'CE', 'action': 'BUY',
+                     'premium': _bsm_price(spot, rl, T_w, R, sigma, 'CE')},
+                    {'strike': rl + 200, 'type': 'CE', 'action': 'SELL',
+                     'premium': _bsm_price(spot, rl+200, T_w, R, sigma, 'CE')},
+                ],
+                'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+                'bias': 'BULLISH', 'risk_level': 'LOW'
+            })
+
+    elif vrp_signal == 'SELL_PREMIUM' or vrp_signal == 'MILD_SELL':
+        # Check intraday direction — DON'T sell premium into a crash
+        if bearish_today and sigma_move > 0.8:
+            print(f"\n  ⚠️  VRP says sell premium BUT intraday is bearish ({intraday_move_pct:+.1f}%)")
+            print(f"     → Recommending defined-risk strategies only")
+            # Iron Condor instead of naked strangle
+            pe_strike = rl - 200
+            ce_strike = rl + 200
+            pe_prem = _bsm_price(spot, pe_strike, T_w, R, sigma, 'PE')
+            ce_prem = _bsm_price(spot, ce_strike, T_w, R, sigma, 'CE')
+            strategies.append({
+                'name': f'Iron Condor {pe_strike-100}/{pe_strike} PE + {ce_strike}/{ce_strike+100} CE',
+                'legs': [
+                    {'strike': pe_strike - 100, 'type': 'PE', 'action': 'BUY',
+                     'premium': _bsm_price(spot, pe_strike-100, T_w, R, sigma, 'PE')},
+                    {'strike': pe_strike, 'type': 'PE', 'action': 'SELL', 'premium': pe_prem},
+                    {'strike': ce_strike, 'type': 'CE', 'action': 'SELL', 'premium': ce_prem},
+                    {'strike': ce_strike + 100, 'type': 'CE', 'action': 'BUY',
+                     'premium': _bsm_price(spot, ce_strike+100, T_w, R, sigma, 'CE')},
+                ],
+                'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+                'bias': 'NEUTRAL', 'risk_level': 'MEDIUM'
+            })
+            # Also suggest a directional put if momentum is strong
+            if sigma_move > 1.0:
+                strategies.append({
+                    'name': f'Bear Put Spread {rl}/{rl-200}',
+                    'legs': [
+                        {'strike': rl, 'type': 'PE', 'action': 'BUY',
+                         'premium': _bsm_price(spot, rl, T_w, R, sigma, 'PE')},
+                        {'strike': rl - 200, 'type': 'PE', 'action': 'SELL',
+                         'premium': _bsm_price(spot, rl-200, T_w, R, sigma, 'PE')},
+                    ],
+                    'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+                    'bias': 'BEARISH', 'risk_level': 'LOW'
+                })
+        else:
+            # Normal sell premium regime
+            pe_strike = rl - 200
+            ce_strike = rl + 200
+            pe_prem = _bsm_price(spot, pe_strike, T_w, R, sigma, 'PE')
+            ce_prem = _bsm_price(spot, ce_strike, T_w, R, sigma, 'CE')
+            strategies.append({
+                'name': f'Short Strangle {pe_strike}/{ce_strike}',
+                'legs': [
+                    {'strike': pe_strike, 'type': 'PE', 'action': 'SELL', 'premium': pe_prem},
+                    {'strike': ce_strike, 'type': 'CE', 'action': 'SELL', 'premium': ce_prem},
+                ],
+                'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+                'bias': 'NEUTRAL', 'risk_level': 'HIGH'
+            })
+
+            # Strategy 2: Iron Condor (weekly) — defined risk
+            strategies.append({
+                'name': f'Iron Condor {pe_strike-100}/{pe_strike} PE + {ce_strike}/{ce_strike+100} CE',
+                'legs': [
+                    {'strike': pe_strike - 100, 'type': 'PE', 'action': 'BUY',
+                     'premium': _bsm_price(spot, pe_strike-100, T_w, R, sigma, 'PE')},
+                    {'strike': pe_strike, 'type': 'PE', 'action': 'SELL', 'premium': pe_prem},
+                    {'strike': ce_strike, 'type': 'CE', 'action': 'SELL', 'premium': ce_prem},
+                    {'strike': ce_strike + 100, 'type': 'CE', 'action': 'BUY',
+                     'premium': _bsm_price(spot, ce_strike+100, T_w, R, sigma, 'CE')},
+                ],
+                'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+                'bias': 'NEUTRAL', 'risk_level': 'MEDIUM'
+            })
+
+            # Strategy 3: Wide strangle (monthly) if high vol
+            if regime in ('HIGH_VOL_RANGE',):
+                pe_s2 = rl - 400
+                ce_s2 = rl + 400
+                strategies.append({
+                    'name': f'Wide Strangle {pe_s2}/{ce_s2} (Monthly)',
+                    'legs': [
+                        {'strike': pe_s2, 'type': 'PE', 'action': 'SELL',
+                         'premium': _bsm_price(spot, pe_s2, T_m, R, sigma, 'PE')},
+                        {'strike': ce_s2, 'type': 'CE', 'action': 'SELL',
+                         'premium': _bsm_price(spot, ce_s2, T_m, R, sigma, 'CE')},
+                    ],
+                    'expiry': 'Monthly', 'dte': dte_monthly, 'T': T_m,
+                    'bias': 'NEUTRAL', 'risk_level': 'HIGH'
+                })
+
+    elif vrp_signal == 'BUY_PREMIUM':
+        # Strategy 1: Long Straddle
+        strategies.append({
+            'name': f'Long Straddle {rl}',
+            'legs': [
+                {'strike': rl, 'type': 'CE', 'action': 'BUY',
+                 'premium': _bsm_price(spot, rl, T_w, R, sigma, 'CE')},
+                {'strike': rl, 'type': 'PE', 'action': 'BUY',
+                 'premium': _bsm_price(spot, rl, T_w, R, sigma, 'PE')},
+            ],
+            'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+            'bias': 'VOLATILITY', 'risk_level': 'MEDIUM'
+        })
+
+        # Strategy 2: Long Strangle (cheaper)
+        strategies.append({
+            'name': f'Long Strangle {rl-100}/{rl+100}',
+            'legs': [
+                {'strike': rl - 100, 'type': 'PE', 'action': 'BUY',
+                 'premium': _bsm_price(spot, rl-100, T_w, R, sigma, 'PE')},
+                {'strike': rl + 100, 'type': 'CE', 'action': 'BUY',
+                 'premium': _bsm_price(spot, rl+100, T_w, R, sigma, 'CE')},
+            ],
+            'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+            'bias': 'VOLATILITY', 'risk_level': 'MEDIUM'
+        })
+    else:
+        # Neutral VRP — use intraday direction first, then 5d trend
+        nifty_5d_ret = (nc[-1] / nc[-6] - 1) * 100 if len(nc) > 6 else 0
+        # Intraday direction overrides 5d trend
+        effective_trend = intraday_move_pct if abs(intraday_move_pct) > 0.5 else nifty_5d_ret
+
+        if effective_trend > 0.5:
+            # Bullish
+            strategies.append({
+                'name': f'Bull Call Spread {rl}/{rl+200}',
+                'legs': [
+                    {'strike': rl, 'type': 'CE', 'action': 'BUY',
+                     'premium': _bsm_price(spot, rl, T_w, R, sigma, 'CE')},
+                    {'strike': rl + 200, 'type': 'CE', 'action': 'SELL',
+                     'premium': _bsm_price(spot, rl+200, T_w, R, sigma, 'CE')},
+                ],
+                'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+                'bias': 'BULLISH', 'risk_level': 'LOW'
+            })
+        elif effective_trend < -0.5:
+            # Bearish
+            strategies.append({
+                'name': f'Bear Put Spread {rl}/{rl-200}',
+                'legs': [
+                    {'strike': rl, 'type': 'PE', 'action': 'BUY',
+                     'premium': _bsm_price(spot, rl, T_w, R, sigma, 'PE')},
+                    {'strike': rl - 200, 'type': 'PE', 'action': 'SELL',
+                     'premium': _bsm_price(spot, rl-200, T_w, R, sigma, 'PE')},
+                ],
+                'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+                'bias': 'BEARISH', 'risk_level': 'LOW'
+            })
+        else:
+            # Range — small strangle
+            strategies.append({
+                'name': f'Short Strangle {rl-100}/{rl+100}',
+                'legs': [
+                    {'strike': rl - 100, 'type': 'PE', 'action': 'SELL',
+                     'premium': _bsm_price(spot, rl-100, T_w, R, sigma, 'PE')},
+                    {'strike': rl + 100, 'type': 'CE', 'action': 'SELL',
+                     'premium': _bsm_price(spot, rl+100, T_w, R, sigma, 'CE')},
+                ],
+                'expiry': 'Weekly', 'dte': dte_weekly, 'T': T_w,
+                'bias': 'NEUTRAL', 'risk_level': 'HIGH'
+            })
+
+    # --- Print Each Strategy ---
+    for si, strat in enumerate(strategies, 1):
+        print(f"\n  {'='*60}")
+        print(f"  📋 STRATEGY {si}: {strat['name']}")
+        print(f"     Expiry: {strat['expiry']} ({strat['dte']} DTE)  |  Bias: {strat['bias']}  |  Risk: {strat['risk_level']}")
+        print(f"  {'─'*60}")
+
+        # Legs with Greeks
+        net_premium = 0
+        net_delta = 0; net_gamma = 0; net_theta = 0; net_vega = 0
+        is_credit = all(l['action'] == 'SELL' for l in strat['legs']) or \
+                    sum(1 for l in strat['legs'] if l['action']=='SELL') > sum(1 for l in strat['legs'] if l['action']=='BUY')
+
+        print(f"  {'Leg':<6} {'Strike':>7} {'Type':>4} {'Action':>5} {'Premium':>8}  {'Delta':>6} {'Gamma':>7} {'Theta':>7} {'Vega':>6}")
+        print(f"  {'─'*60}")
+
+        for li, leg in enumerate(strat['legs'], 1):
+            g = _bsm_greeks(spot, leg['strike'], strat['T'], R, sigma, leg['type'])
+            prem = round(g['price'], 2)
+            leg['premium'] = prem  # Update with BSM price
+
+            sign = -1 if leg['action'] == 'SELL' else 1
+            net_premium += prem * sign
+            net_delta += g['delta'] * sign
+            net_gamma += g['gamma'] * sign
+            net_theta += g['theta'] * sign
+            net_vega += g['vega'] * sign
+
+            act_sym = 'S' if leg['action'] == 'SELL' else 'B'
+            print(f"  L{li:<4} {leg['strike']:>7} {leg['type']:>4} {act_sym:>5}  ₹{prem:>6.2f}  "
+                  f"{g['delta']:>+6.3f} {g['gamma']:>7.5f} {g['theta']:>+7.2f} {g['vega']:>6.2f}")
+
+        # Net Greeks
+        print(f"  {'─'*60}")
+        net_type = "CREDIT" if net_premium < 0 else "DEBIT"
+        abs_prem = abs(net_premium)
+        print(f"  NET   {'':>7} {'':>4} {'':>5}  ₹{abs_prem:>6.2f}  "
+              f"{net_delta:>+6.3f} {net_gamma:>7.5f} {net_theta:>+7.2f} {net_vega:>6.2f}")
+        print(f"  Type: {net_type} ₹{abs_prem:.2f} per unit  |  Per lot: ₹{abs_prem*LOT_SIZE:,.0f}")
+
+        # Theta decay (per day)
+        daily_theta = net_theta * LOT_SIZE
+        print(f"  Daily θ decay: ₹{daily_theta:+,.0f}/lot  ({dte_weekly}d to expiry: ₹{daily_theta*dte_weekly:+,.0f})")
+
+        # Max profit / Max loss
+        if net_type == "CREDIT":
+            max_profit = abs_prem * LOT_SIZE
+            # For defined risk (iron condor), compute max loss
+            strikes = sorted(set(l['strike'] for l in strat['legs']))
+            if len(strikes) >= 4:
+                spread_width = strikes[1] - strikes[0]
+                max_loss = (spread_width - abs_prem) * LOT_SIZE
+            else:
+                max_loss = float('inf')
+            print(f"\n  Max Profit: ₹{max_profit:,.0f}")
+            if max_loss == float('inf'):
+                print(f"  Max Loss:   UNLIMITED (naked short)")
+                print(f"  ⚠️  Use SL at 2x premium collected (₹{abs_prem*2:.0f})")
+            else:
+                print(f"  Max Loss:   ₹{max_loss:,.0f}")
+                ror = max_profit / max_loss * 100 if max_loss > 0 else 0
+                print(f"  Risk/Reward: 1:{ror/100:.1f}  ({ror:.0f}% return on risk)")
+        else:
+            max_loss = abs_prem * LOT_SIZE
+            print(f"\n  Max Loss (debit): ₹{max_loss:,.0f}")
+            if len(strat['legs']) == 2 and strat['legs'][0]['action'] != strat['legs'][1]['action']:
+                strikes = sorted(set(l['strike'] for l in strat['legs']))
+                spread_width = strikes[-1] - strikes[0]
+                max_profit = (spread_width - abs_prem) * LOT_SIZE
+                print(f"  Max Profit:       ₹{max_profit:,.0f}")
+            else:
+                print(f"  Max Profit:       UNLIMITED (long vol)")
+
+        # Position sizing
+        max_risk = ACCOUNT * MAX_RISK_PCT
+        if max_loss != float('inf') and max_loss > 0:
+            max_lots = int(max_risk / max_loss)
+        elif net_type == "CREDIT":
+            max_lots = int(max_risk / (abs_prem * 2 * LOT_SIZE))  # SL at 2x
+        else:
+            max_lots = int(max_risk / (abs_prem * LOT_SIZE)) if abs_prem > 0 else 1
+        max_lots = max(1, max_lots)
+        print(f"\n  Position Size: {max_lots} lot(s) (₹{ACCOUNT:,.0f} account, {MAX_RISK_PCT:.0%} risk)")
+
+        # P&L Scenarios
+        offsets = [-3, -2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2, 3]
+        spot_range = [spot + off * dm for off in offsets]
+        pnl_rows = _strategy_pnl(strat['legs'], spot_range, LOT_SIZE)
+
+        print(f"\n  P&L AT EXPIRY (per lot)")
+        print(f"  {'Spot':>10} {'Move':>8} {'P&L':>10}  {'':>10}")
+        print(f"  {'─'*45}")
+        for row, off in zip(pnl_rows, offsets):
+            bar = '█' * min(20, int(abs(row['pnl']) / 200)) if row['pnl'] != 0 else ''
+            color = '+' if row['pnl'] >= 0 else ''
+            label = f"({off:+.1f}σ)" if off != 0 else "(ATM)"
+            print(f"  {row['spot']:>10,.0f} {label:>8} ₹{row['pnl']:>+9,.0f}  "
+                  f"{'🟢' if row['pnl'] >= 0 else '🔴'} {bar}")
+
+    # --- Breakeven Summary ---
+    print(f"\n  {'='*60}")
+    print(f"  📊 KEY LEVELS")
+    print(f"  {'─'*60}")
+    print(f"  Spot:     {spot:,.2f}")
+    print(f"  1σ Day:   {spot-dm:,.0f} — {spot+dm:,.0f}")
+    print(f"  2σ Day:   {spot-2*dm:,.0f} — {spot+2*dm:,.0f}")
+    print(f"  1σ Week:  {spot-wm:,.0f} — {spot+wm:,.0f}")
+
+    # Max pain estimate (approximate from round levels OI)
+    mp = rl  # Simplified max pain = ATM round level
+    print(f"  Max Pain: ~{mp} (estimated)")
+
+    print(f"\n  ⚠️  BSM prices are theoretical — actual premiums may differ")
+    print(f"  ⚠️  Always check live option chain before trading")
+    print("=" * 78)
+
+
 def main():
     quick = '--quick' in sys.argv
+    nifty50_only = '--nifty50' in sys.argv
+    extended = '--extended' in sys.argv
+    options_only = '--options' in sys.argv
+    news_only = '--news' in sys.argv
+
+    # --- News-Only Mode ---
+    if news_only:
+        if HAS_NEWS_INTEL:
+            engine = NewsIntelligenceEngine()
+            report = engine.run(verbose=True)
+            os.makedirs('daily_output', exist_ok=True)
+            ds = datetime.now().strftime('%Y%m%d_%H%M')
+            with open(f'daily_output/news_intel_{ds}.json', 'w') as f:
+                json.dump({
+                    'timestamp': report['timestamp'],
+                    'articles_scanned': report['articles_scanned'],
+                    'global_risk_score': report['global_risk_score'],
+                    'global_events_unique': report['global_events_unique'],
+                    'sector_multipliers': report['sector_multipliers'],
+                    'alerts': report['alerts'],
+                }, f, indent=2)
+            print(f"\n💾 Report saved: daily_output/news_intel_{ds}.json")
+        else:
+            print("❌ news_intelligence.py not found. Place it in the same directory.")
+        return
+
+    if nifty50_only:
+        scan_universe = NIFTY50
+        scan_label = 'NIFTY50'
+    elif extended:
+        scan_universe = list(set(NIFTY50 + NIFTY_NEXT50))
+        scan_label = 'NIFTY50 + NEXT50'
+    else:
+        scan_universe = FULL_UNIVERSE
+        scan_label = 'FULL 154 (NIFTY50 + NEXT50 + MIDCAP)'
     tomorrow = (datetime.now() + timedelta(days=1)).strftime('%B %d, %Y')
 
     print("=" * 78)
-    print(f"  MIME V8 FULL PIPELINE — DAILY SIGNALS FOR {tomorrow}")
-    print(f"  11-Gate AetherNEXUS v4.1 + MacroGuard v3.5")
-    print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M IST')}")
+    if options_only:
+        print(f"  MIME V8 — FULL OPTIONS ANALYSIS FOR {tomorrow}")
+        print(f"  NIFTY + BANKNIFTY Index Options + Equity Stock Options")
+        print(f"  GARCH + VRP + Regime + BSM Greeks + 12-Gate Pipeline")
+        print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M IST')}")
+    else:
+        print(f"  MIME V8 FULL PIPELINE — DAILY SIGNALS FOR {tomorrow}")
+        print(f"  12-Gate AetherNEXUS v4.1 + MacroGuard v3.5 + NewsIntel")
+        print(f"  Scanning: {len(scan_universe)} stocks ({scan_label})")
+        print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M IST')}")
     print("=" * 78)
 
     # --- Load Modules ---
@@ -899,6 +1841,39 @@ def main():
                 print(f"  📂 Loaded backtest stats: WR={bt_wr:.1%}")
         except: pass
 
+    # --- Gate 0: Fundamental Pre-Screen ---
+    fund_scores = {}
+    fund_blocked = set()
+    if not options_only:
+        try:
+            if os.path.exists('data_cache/fundamentals.json'):
+                with open('data_cache/fundamentals.json') as ff:
+                    fund_data = json.load(ff)
+                age = (datetime.now() - datetime.fromisoformat(fund_data['scan_date'])).days
+                for sym, r in fund_data.get('stocks', {}).items():
+                    fund_scores[sym] = {
+                        'score': r['composite_score'],
+                        'grade': r['institutional_grade'],
+                        'pe': r['valuation']['pe_ratio'],
+                        'roe': r['profitability']['roe_pct'],
+                        'piotroski': r['quality_scores']['piotroski_f_score'],
+                        'altman': r['quality_scores']['altman_zone'],
+                        'fcf_yield': r['valuation']['fcf_yield'],
+                        'de': r['financial_health']['debt_to_equity'],
+                    }
+                    # Block STRONG_SELL + DISTRESS
+                    if r['composite_score'] < 35 or r['quality_scores']['altman_zone'] == 'DISTRESS':
+                        fund_blocked.add(sym)
+                print(f"  📊 Fundamentals loaded: {len(fund_scores)} stocks (age: {age}d)")
+                if fund_blocked:
+                    print(f"  ⛔ Fundamental blocks: {len(fund_blocked)} stocks (score<35 or DISTRESS)")
+                if age > 10:
+                    print(f"  ⚠️ Fundamentals are {age} days old — run weekly retrain to refresh")
+            else:
+                print(f"  ℹ️ No fundamental cache — run weekly_retrain_v2 to enable Gate 0")
+        except Exception as e:
+            print(f"  ⚠️ Fundamental load failed: {e}")
+
     # --- Download Data ---
     print("\n📡 Downloading data...")
     start = datetime.now() - timedelta(days=400)
@@ -916,12 +1891,15 @@ def main():
         except: pass
 
     stock_data = {}
-    for sym in NIFTY50:
-        try:
-            df = flatten_cols(yf.download(sym, start=start, end=end, progress=False))
-            if len(df) > 100: stock_data[sym] = df
-        except: pass
-    print(f"  ✅ {len(stock_data)} stocks loaded")
+    if not options_only:
+        for sym in scan_universe:
+            try:
+                df = flatten_cols(yf.download(sym, start=start, end=end, progress=False))
+                if len(df) > 100: stock_data[sym] = df
+            except: pass
+        print(f"  ✅ {len(stock_data)} stocks loaded")
+    else:
+        print(f"  ⏩ Options-only mode — skipping {len(scan_universe)} stock downloads")
 
     nifty_df = cross_data.get('^NSEI')
     vix_df = cross_data.get('^INDIAVIX')
@@ -989,6 +1967,38 @@ def main():
         icon = "🟢" if m >= 0.95 else "🟡" if m >= 0.80 else "🟠" if m >= 0.65 else "🔴"
         print(f"  {sector:15s} {m:5.2f}  {icon} {d}")
 
+    # --- Gate 12: News Intelligence ---
+    news_report = None
+    news_sector_mults = {}
+    if HAS_NEWS_INTEL:
+        try:
+            news_engine = NewsIntelligenceEngine()
+            news_report = news_engine.run(verbose=True)
+            news_sector_mults = news_report.get('sector_multipliers', {})
+            global_news_risk = news_report.get('global_risk_score', 0)
+
+            # Apply global news risk to regime_risk
+            if global_news_risk < -0.3:
+                news_global_mult = 0.60
+                print(f"\n  🔴 GLOBAL NEWS: SEVERE RISK-OFF ({global_news_risk:+.3f}) → 0.60x on all positions")
+            elif global_news_risk < -0.15:
+                news_global_mult = 0.80
+                print(f"\n  🟠 GLOBAL NEWS: ELEVATED RISK ({global_news_risk:+.3f}) → 0.80x on all positions")
+            elif global_news_risk < -0.05:
+                news_global_mult = 0.90
+                print(f"\n  🟡 GLOBAL NEWS: MILD CAUTION ({global_news_risk:+.3f}) → 0.90x on all positions")
+            else:
+                news_global_mult = 1.00
+                print(f"\n  ⚪ GLOBAL NEWS: NEUTRAL ({global_news_risk:+.3f}) → no adjustment")
+
+            regime_risk *= news_global_mult
+        except Exception as e:
+            print(f"\n  ⚠️ News Intelligence failed: {e}")
+            news_global_mult = 1.0
+    else:
+        print("\n  ℹ️  Gate 12 (News Intelligence) not available — install news_intelligence.py")
+        news_global_mult = 1.0
+
     # --- Market Summary ---
     print("\n" + "=" * 78)
     print("📊 MARKET SUMMARY")
@@ -1024,9 +2034,270 @@ def main():
     else:
         tail_result = {'risk_level': 'UNKNOWN'}
 
+    # --- Options Only Mode ---
+    if options_only:
+        # ═══════════════════════════════════════════════════════
+        # PART 1: NIFTY INDEX OPTIONS
+        # ═══════════════════════════════════════════════════════
+        run_options_analysis(nifty_df, vix_df, garch_result, regime_result, cross_data,
+                            index_name='NIFTY', index_ticker='^NSEI', lot_size=75, strike_step=100)
+
+        # ═══════════════════════════════════════════════════════
+        # PART 2: BANKNIFTY INDEX OPTIONS
+        # ═══════════════════════════════════════════════════════
+        banknifty_df = cross_data.get('^NSEBANK')
+        if banknifty_df is not None and len(banknifty_df) > 100:
+            print("\n\n")
+            # GARCH on BankNIFTY
+            bnf_c = banknifty_df['Close'].values.astype(float)
+            bnf_garch = garch.fit_and_forecast(bnf_c)
+            if bnf_garch:
+                print(f"  📈 BANKNIFTY GARCH: Forecast={bnf_garch['garch_forecast']:.1f}%  "
+                      f"RV20d={bnf_garch['realized_20d']:.1f}%  "
+                      f"Ratio={bnf_garch['vol_ratio']:.2f}x")
+
+            # Regime on BankNIFTY
+            bnf_regime = regime_det.detect(bnf_c,
+                                           banknifty_df['High'].values.astype(float),
+                                           banknifty_df['Low'].values.astype(float))
+            print(f"  📊 BANKNIFTY Regime: {bnf_regime['regime']} (risk_mult={bnf_regime['risk_mult']:.2f})")
+
+            run_options_analysis(banknifty_df, vix_df, bnf_garch, bnf_regime, cross_data,
+                                index_name='BANKNIFTY', index_ticker='^NSEBANK',
+                                lot_size=30, strike_step=100)
+        else:
+            print("\n  ⚠️ BANKNIFTY data unavailable — skipping index options")
+
+        # ═══════════════════════════════════════════════════════
+        # PART 3: EQUITY STOCK OPTIONS (F&O eligible NIFTY50)
+        # ═══════════════════════════════════════════════════════
+        print("\n\n" + "=" * 78)
+        print("🏛️  EQUITY STOCK OPTIONS SCAN")
+        print(f"   F&O-eligible stocks from NIFTY50 universe")
+        print("=" * 78)
+
+        # Download stock data (skipped earlier in --options mode)
+        print("\n  📡 Downloading NIFTY50 stock data for options scan...")
+        eq_stock_data = {}
+        for sym in NIFTY50:
+            if sym not in FNO_LOT_SIZE:
+                continue  # Skip non-F&O stocks
+            try:
+                df = flatten_cols(yf.download(sym, start=start, end=end, progress=False))
+                if len(df) > 100:
+                    eq_stock_data[sym] = df
+            except:
+                pass
+        print(f"  ✅ {len(eq_stock_data)} F&O stocks loaded")
+
+        # Run 12-gate signal pipeline on each stock
+        print(f"\n  🧠 Running signal pipeline on {len(eq_stock_data)} stocks...")
+        eq_results = []
+        for sym, df in eq_stock_data.items():
+            try:
+                features, nn_feat = compute_all_features(df, nifty_df, vix_df)
+                if features is None:
+                    continue
+
+                c = df['Close'].values.astype(float)
+                chg = (c[-1] / c[-2] - 1) * 100
+                atr = compute_atr(df)
+
+                # Gate 1-2: Neural Net
+                nn_result = neural.predict(nn_feat) if nn_feat is not None else None
+                if nn_result:
+                    signal = nn_result['signal']
+                    conf = nn_result['confidence']
+                else:
+                    mom = features.get('momentum_20d', 0)
+                    mom5 = features.get('momentum_5d', 0)
+                    rsi = features.get('rsi_14', 50)
+                    macd_h = features.get('macd_hist', 0)
+                    z = features.get('mean_rev_z', 0)
+                    boll = features.get('bollinger_pos', 0.5)
+                    score = 0
+                    # Momentum
+                    if mom > 0.02: score += 1
+                    elif mom < -0.02: score -= 1
+                    if mom5 > 0.01: score += 1
+                    elif mom5 < -0.01: score -= 1
+                    # RSI
+                    if rsi < 30: score += 1
+                    elif rsi > 70: score -= 1
+                    # MACD
+                    if macd_h > 0: score += 1
+                    elif macd_h < 0: score -= 1
+                    # Mean Reversion Z
+                    if z < -1.5: score += 1
+                    elif z > 1.5: score -= 1
+                    # Bollinger
+                    if boll < 0.1: score += 1
+                    elif boll > 0.9: score -= 1
+
+                    if score >= 3: signal, conf = 'STRONG_BUY', 'HIGH'
+                    elif score >= 1: signal, conf = 'BUY', 'MEDIUM'
+                    elif score <= -3: signal, conf = 'STRONG_SELL', 'HIGH'
+                    elif score <= -1: signal, conf = 'SELL', 'MEDIUM'
+                    else: signal, conf = 'HOLD', 'LOW'
+
+                # Gate 3: Regime per stock
+                stock_regime = regime_det.detect(c, df['High'].values.astype(float),
+                                                  df['Low'].values.astype(float))
+
+                # Gate 8: Tail risk
+                stock_returns = np.diff(np.log(c))
+                stock_tail = tail_risk.compute(stock_returns)
+
+                # Gate 9: Kelly
+                kelly_result = kelly.compute(
+                    win_rate=bt_wr, avg_win_pct=bt_avg_win, avg_loss_pct=bt_avg_loss,
+                    confidence=1.0, regime_mult=stock_regime['risk_mult']
+                )
+
+                # Gate 10: MacroGuard
+                clean = sym.replace('.NS', '')
+                sector = STOCK_SECTOR.get(clean, 'OTHER')
+                macro_mult, macro_gates = mg.get_multiplier(sym)
+
+                # Gate 12: News Intelligence (sector-specific)
+                eq_news_mult = news_sector_mults.get(sector, 1.0) if news_sector_mults else 1.0
+
+                # Combined mult (includes all gates)
+                combined = min(regime_risk, stock_regime['risk_mult'], macro_mult, eq_news_mult)
+                if stock_tail['risk_level'] == 'CRITICAL':
+                    combined *= 0.5
+
+                eq_results.append({
+                    'symbol': sym,
+                    'clean': clean,
+                    'price': float(c[-1]),
+                    'chg': chg,
+                    'signal': signal,
+                    'confidence': conf,
+                    'atr': atr,
+                    'features': features,
+                    'regime': stock_regime,
+                    'tail': stock_tail,
+                    'kelly': kelly_result,
+                    'macro_mult': macro_mult,
+                    'news_mult': eq_news_mult,
+                    'news_sector': sector,
+                    'combined_mult': combined,
+                })
+            except Exception as e:
+                print(f"  ⚠️ {sym}: {e}")
+
+        # Split by signal
+        eq_buys = [r for r in eq_results if 'BUY' in r['signal']]
+        eq_sells = [r for r in eq_results if 'SELL' in r['signal']]
+        eq_holds = [r for r in eq_results if r['signal'] == 'HOLD']
+
+        eq_buys.sort(key=lambda x: 0 if x['confidence'] == 'HIGH' else (1 if x['confidence'] == 'MEDIUM' else 2))
+        eq_sells.sort(key=lambda x: 0 if x['confidence'] == 'HIGH' else (1 if x['confidence'] == 'MEDIUM' else 2))
+
+        vix_now = vix_val_final if 'vix_val_final' in dir() and vix_val_final > 0 else 14.0
+        if vix_df is not None:
+            vix_now = float(vix_df['Close'].values.astype(float)[-1])
+
+        # === BUY Signal Options ===
+        if eq_buys:
+            print(f"\n  🟢 BULLISH OPTIONS TRADES ({len(eq_buys)} stocks with BUY signal)")
+            print(f"  {'─'*70}")
+            for r in eq_buys:
+                lot_sz = FNO_LOT_SIZE.get(r['symbol'])
+                if not lot_sz:
+                    continue
+                opts = stock_options_recommendation(
+                    symbol=r['symbol'], price=r['price'], signal=r['signal'],
+                    atr=r['atr'], confidence=r['confidence'],
+                    vix_val=vix_now, kelly_pct=r['kelly']['pct'], account=ACCOUNT_SIZE
+                )
+                if opts:
+                    print(f"\n  📌 {r['clean']:12s}  ₹{r['price']:>9,.2f}  {r['signal']} ({r['confidence']})")
+                    print(f"     RSI: {r['features'].get('rsi_14', 0):.0f}  "
+                          f"Mom20d: {r['features'].get('momentum_20d', 0):+.2%}  "
+                          f"Mom5d: {r['features'].get('momentum_5d', 0):+.2%}  "
+                          f"Z: {r['features'].get('mean_rev_z', 0):+.2f}  "
+                          f"Regime: {r['regime']['regime']}")
+                    print(f"     Macro: {r['macro_mult']:.2f}  "
+                          f"News({r.get('news_sector','?')}): {r.get('news_mult', 1.0):.2f}  "
+                          f"Combined: {r['combined_mult']:.2f}")
+                    print(f"     Kelly: ₹{r['kelly']['amount']:,.0f} ({r['kelly']['pct']:.1f}%)  "
+                          f"Lot Size: {lot_sz}")
+                    for si, so in enumerate(opts, 1):
+                        print(f"     [{si}] {so['type']}: {so['legs']}")
+                        print(f"         Expiry: {so['expiry']}  |  Risk: {so['risk_level']}")
+                        if 'net_debit' in so:
+                            print(f"         Debit: ₹{so['net_debit']:.2f}/share  |  Lot Cost: ₹{so.get('lot_cost', 0):,.0f}")
+                            print(f"         Max Profit: ₹{so['max_profit']}/share  |  Max Loss: ₹{so['max_loss']}/share")
+                            if 'risk_reward' in so:
+                                print(f"         Breakeven: ₹{so['breakeven']:,.2f}  |  R:R = 1:{so['risk_reward']:.1f}")
+                        elif 'net_credit' in so:
+                            print(f"         Credit: ₹{so['net_credit']:.2f}/share  |  Lot Income: ₹{so.get('lot_income', 0):,.0f}")
+                            print(f"         Max Profit: ₹{so['max_profit']}/share  |  Breakeven: ₹{so['breakeven']:,.2f}")
+                        if 'delta' in so:
+                            print(f"         Delta: {so['delta']:.3f}  |  Theta: {so['theta']:.3f}")
+        else:
+            print(f"\n  ⚠️ No BUY signals — no bullish equity options trades")
+
+        # === SELL Signal Options ===
+        if eq_sells:
+            print(f"\n  🔴 BEARISH OPTIONS TRADES ({len(eq_sells)} stocks with SELL signal)")
+            print(f"  {'─'*70}")
+            for r in eq_sells:
+                lot_sz = FNO_LOT_SIZE.get(r['symbol'])
+                if not lot_sz:
+                    continue
+                opts = stock_options_recommendation(
+                    symbol=r['symbol'], price=r['price'], signal=r['signal'],
+                    atr=r['atr'], confidence=r['confidence'],
+                    vix_val=vix_now, kelly_pct=0, account=ACCOUNT_SIZE
+                )
+                if opts:
+                    print(f"\n  📌 {r['clean']:12s}  ₹{r['price']:>9,.2f}  {r['signal']} ({r['confidence']})")
+                    print(f"     RSI: {r['features'].get('rsi_14', 0):.0f}  "
+                          f"Mom20d: {r['features'].get('momentum_20d', 0):+.2%}  "
+                          f"Z: {r['features'].get('mean_rev_z', 0):+.2f}  "
+                          f"Regime: {r['regime']['regime']}")
+                    for si, so in enumerate(opts[:2], 1):  # Top 2 strategies
+                        print(f"     [{si}] {so['type']}: {so['legs']}")
+                        print(f"         Expiry: {so['expiry']}  |  Risk: {so['risk_level']}")
+                        if 'net_debit' in so:
+                            print(f"         Debit: ₹{so['net_debit']:.2f}  |  Lot: ₹{so.get('lot_cost', 0):,.0f}  |  R:R = 1:{so.get('risk_reward', 0):.1f}")
+
+        # === HOLD Signal — Neutral Options ===
+        eq_neutral = [r for r in eq_holds if FNO_LOT_SIZE.get(r['symbol'])]
+        if eq_neutral:
+            print(f"\n  ⚪ NEUTRAL STOCKS ({len(eq_neutral)} HOLDs) — no directional options recommended")
+            for r in eq_neutral[:5]:
+                print(f"     {r['clean']:12s}  ₹{r['price']:>9,.2f}  HOLD  "
+                      f"RSI: {r['features'].get('rsi_14', 0):.0f}  "
+                      f"Regime: {r['regime']['regime']}")
+
+        # Summary
+        print("\n" + "=" * 78)
+        print("📋 OPTIONS MODE SUMMARY")
+        print("=" * 78)
+        print(f"  NIFTY Options:    ✅")
+        bnf_status = "✅" if banknifty_df is not None and len(banknifty_df) > 100 else "❌"
+        print(f"  BANKNIFTY Options:{bnf_status}")
+        print(f"  Equity Options:   {len(eq_buys)} BUY / {len(eq_sells)} SELL / {len(eq_holds)} HOLD")
+        print(f"  Regime: {regime_result['regime']}  |  Tail: {tail_result['risk_level']}")
+        if news_report:
+            nr_events = news_report.get('global_events_unique', [])
+            print(f"  News:   {news_report['articles_scanned']} articles  |  "
+                  f"Global Risk: {news_report['global_risk_score']:+.3f}  |  "
+                  f"Events: {', '.join(nr_events[:4]) if nr_events else 'none'}")
+            for a in news_report.get('alerts', []):
+                icon = "🔴" if a['severity'] == 'CRITICAL' else "🟠"
+                print(f"  {icon} {a['type']} → {', '.join(a['affected_sectors'])}")
+        print(f"  Account: ₹{ACCOUNT_SIZE:,.0f}")
+        print("=" * 78)
+        return
+
     # --- Scan Stocks (Gates 1-2, 5-7, 9, 11) ---
     print("\n" + "=" * 78)
-    print("🧠 FULL 11-GATE STOCK SCAN")
+    print("🧠 FULL 12-GATE STOCK SCAN")
     print("=" * 78)
 
     results = []
@@ -1054,6 +2325,11 @@ def main():
             # Gate 10: MacroGuard
             macro_mult, macro_gates = mg.get_multiplier(sym)
 
+            # Gate 12: News Intelligence (sector-specific)
+            clean_sym = sym.replace('.NS', '')
+            stock_sector = STOCK_SECTOR.get(clean_sym, 'Consumer')
+            news_mult = news_sector_mults.get(stock_sector, 1.0) if news_sector_mults else 1.0
+
             # Gate 3: Per-stock regime (using stock's own prices)
             stock_regime = regime_det.detect(c)
             stock_regime_mult = stock_regime['risk_mult']
@@ -1065,40 +2341,51 @@ def main():
             stock_returns = np.diff(np.log(c))
             stock_tail = tail_risk.compute(stock_returns)
 
-            # Gate 9: Kelly Sizing
+            # Gate 9: Kelly Sizing (includes news in regime_mult)
             kelly_result = kelly.compute(
                 win_rate=bt_wr,
                 avg_win_pct=bt_avg_win,
                 avg_loss_pct=bt_avg_loss,
                 confidence=avg_nn_conf,
-                regime_mult=min(regime_risk, stock_regime_mult, macro_mult),
+                regime_mult=min(regime_risk, stock_regime_mult, macro_mult, news_mult),
             )
 
             # Gate 11: Feed drift monitor
             if nn_result:
                 drift.update('model_accuracy', avg_nn_conf)
 
-            # Combined risk multiplier
-            combined_mult = max(0.10, macro_mult * regime_risk * (1.0 if stock_tail['risk_level'] != 'CRITICAL' else 0.5))
+            # Combined risk multiplier (now includes Gate 12 news)
+            tail_mult = 0.5 if stock_tail['risk_level'] == 'CRITICAL' else 1.0
+            combined_mult = max(0.10, macro_mult * regime_risk * news_mult * tail_mult)
 
             # Apply gates — block signals if risk is too high
             original = signal
+            block_reason = ''
             if combined_mult < 0.30 and 'BUY' in signal:
-                signal = 'HOLD'; conf = 'LOW'
+                signal = 'HOLD'; conf = 'LOW'; block_reason = 'risk_mult<0.30'
             elif combined_mult < 0.55 and signal == 'STRONG BUY':
                 signal = 'BUY'; conf = 'MEDIUM'
             elif stock_tail['risk_level'] == 'CRITICAL' and 'BUY' in signal:
+                signal = 'HOLD'; conf = 'LOW'; block_reason = 'CRITICAL_tail'
+
+            # Gate 0: Fundamental block
+            fund_info = fund_scores.get(sym, {})
+            if sym in fund_blocked and 'BUY' in signal:
                 signal = 'HOLD'; conf = 'LOW'
+                block_reason = f"FUND_BLOCK(score={fund_info.get('score','?')},altman={fund_info.get('altman','?')})"
 
             results.append({
                 'symbol': sym.replace('.NS', ''), 'price': c[-1], 'chg': chg,
                 'signal': signal, 'original': original, 'confidence': conf,
                 'votes': votes, 'features': features, 'atr': atr,
                 'macro_mult': macro_mult, 'macro_gates': macro_gates,
+                'news_mult': news_mult, 'news_sector': stock_sector,
                 'regime': stock_regime, 'garch': stock_garch, 'tail': stock_tail,
                 'kelly': kelly_result, 'combined_mult': combined_mult,
                 'nn_conf': avg_nn_conf, 'blocked': signal != original,
+                'block_reason': block_reason,
                 'nn_active': nn_result is not None,
+                'fundamental': fund_info,
             })
         except Exception as e:
             pass
@@ -1114,23 +2401,29 @@ def main():
     # Signal table
     nn_tag = "🧠" if neural.available else "📏"
     print(f"\n  {nn_tag} Signal Source: {'Neural Net Ensemble' if neural.available else 'Rule-Based Fallback'}")
-    print(f"\n  {'Stock':12s} {'Price':>9s} {'Chg':>7s} {'Signal':>12s} {'Conf':>6s} {'Macro':>5s} {'Kelly':>6s}  {'Mom':>5s} {'MR':>5s} {'RA':>5s}")
-    print("  " + "-" * 85)
+    print(f"\n  {'Stock':12s} {'Price':>9s} {'Chg':>7s} {'Signal':>12s} {'Conf':>6s} {'Macro':>5s} {'News':>5s} {'Kelly':>6s}  {'Mom':>5s} {'MR':>5s} {'RA':>5s}")
+    print("  " + "-" * 95)
     for r in results:
         mf = f"{r['macro_mult']:.2f}" if r['macro_mult'] < 0.95 else " 1.0 "
+        nf = f"{r['news_mult']:.2f}" if r['news_mult'] < 0.95 else " 1.0 "
         kf = f"{r['kelly']['pct']:.1f}%" if r['kelly']['pct'] > 0 else "  0  "
         bk = " ⛔" if r['blocked'] else ""
-        print(f"  {r['symbol']:12s} {r['price']:>9.2f} {r['chg']:>+6.2f}% {r['signal']:>12s} {r['confidence']:>6s} {mf:>5s} {kf:>6s}  "
+        print(f"  {r['symbol']:12s} {r['price']:>9.2f} {r['chg']:>+6.2f}% {r['signal']:>12s} {r['confidence']:>6s} {mf:>5s} {nf:>5s} {kf:>6s}  "
               f"{r['votes'].get('momentum','?'):>5s} {r['votes'].get('mean_rev','?'):>5s} {r['votes'].get('risk_adj','?'):>5s}{bk}")
-    print("  " + "-" * 85)
+    print("  " + "-" * 95)
     print(f"  Total: {len(buys)} BUY  |  {len(results)-len(buys)-len(sells)} HOLD  |  {len(sells)} SELL")
     if blocked:
-        print(f"  ⛔ {len(blocked)} blocked by risk gates: {', '.join(r['symbol'] for r in blocked)}")
+        fund_blocks = [r for r in blocked if 'FUND_BLOCK' in r.get('block_reason', '')]
+        risk_blocks = [r for r in blocked if 'FUND_BLOCK' not in r.get('block_reason', '')]
+        if risk_blocks:
+            print(f"  ⛔ {len(risk_blocks)} blocked by risk gates: {', '.join(r['symbol'] for r in risk_blocks)}")
+        if fund_blocks:
+            print(f"  📊 {len(fund_blocks)} blocked by fundamentals: {', '.join(r['symbol'] for r in fund_blocks)}")
 
     # --- Detailed BUYs ---
     if buys:
         print("\n" + "=" * 78)
-        print("🟢 TRADE CANDIDATES — ALL 11 GATES PASSED")
+        print("🟢 TRADE CANDIDATES — ALL 12 GATES PASSED")
         print("=" * 78)
         for r in buys:
             f = r['features']; entry = r['price']
@@ -1155,13 +2448,68 @@ def main():
             for gn, gi in r['macro_gates'].items():
                 if gi['m'] < 0.95:
                     print(f"               ⚠️ {gn}: {gi['m']:.2f}x — {gi['d']}")
+            # Gate 12: News Intelligence
+            if r['news_mult'] < 0.95:
+                ns = news_report['sector_scores'].get(r['news_sector'], {}) if news_report else {}
+                news_sent = ns.get('sentiment', 0)
+                news_sig = ns.get('signal', 'N/A')
+                print(f"     Gate 12   News:     {r['news_mult']:.2f}x — {r['news_sector']} ({news_sig}, sent={news_sent:+.3f})")
+            else:
+                print(f"     Gate 12   News:     1.00x — {r['news_sector']} (clear)")
             print(f"     ── Position ──")
             print(f"     Kelly Size: ₹{r['kelly']['amount']:,.0f} ({r['kelly']['pct']:.1f}% of capital)")
             print(f"     Combined Risk Mult: {r['combined_mult']:.2f}x")
             eff_amount = r['kelly']['amount'] * r['combined_mult']
             print(f"     Effective Size: ₹{eff_amount:,.0f} ({eff_amount/ACCOUNT_SIZE*100:.1f}% of ₹{ACCOUNT_SIZE:,.0f})")
+
+            # Gate 0: Fundamental info (if cached)
+            fi = r.get('fundamental', {})
+            if fi:
+                f_score = fi.get('score', '?')
+                f_grade = fi.get('grade', '?')
+                f_pe = fi.get('pe')
+                f_roe = fi.get('roe')
+                f_pio = fi.get('piotroski')
+                f_alt = fi.get('altman', '?')
+                f_fcf = fi.get('fcf_yield')
+                f_de = fi.get('de')
+                print(f"     ── Fundamentals ──")
+                print(f"     Score: {f_score}/100 ({f_grade})  |  "
+                      f"P/E: {f_pe or 'N/A'}  |  ROE: {f'{f_roe:.1f}%' if f_roe else 'N/A'}  |  "
+                      f"Piotroski: {f_pio or 'N/A'}/9  |  Altman: {f_alt}")
+                print(f"     FCF Yield: {f'{f_fcf:.1f}%' if f_fcf else 'N/A'}  |  "
+                      f"D/E: {f_de if f_de else 'N/A'}")
+
+            # === Stock Options Recommendations ===
+            vix_now = vix_val_final if vix_val_final > 0 else 14.0
+            stock_opts = stock_options_recommendation(
+                symbol=r['symbol'], price=entry, signal=r['signal'],
+                atr=r['atr'], confidence=r['confidence'],
+                vix_val=vix_now, kelly_pct=r['kelly']['pct'],
+                account=ACCOUNT_SIZE
+            )
+            if stock_opts:
+                print(f"     ── Options Strategies ──")
+                lot_sz = FNO_LOT_SIZE.get(r['symbol'], '?')
+                print(f"     F&O Lot Size: {lot_sz}")
+                for si, so in enumerate(stock_opts, 1):
+                    print(f"     [{si}] {so['type']}: {so['legs']}")
+                    print(f"         Expiry: {so['expiry']}  |  Risk: {so['risk_level']}")
+                    if 'net_debit' in so:
+                        print(f"         Net Debit: ₹{so['net_debit']:.2f}/share  |  Lot Cost: ₹{so.get('lot_cost', 0):,.0f}")
+                        print(f"         Max Profit: ₹{so['max_profit']}/share  |  Max Loss: ₹{so['max_loss']}/share")
+                        if 'risk_reward' in so:
+                            print(f"         Breakeven: ₹{so['breakeven']:,.2f}  |  R:R = 1:{so['risk_reward']:.1f}")
+                    elif 'net_credit' in so:
+                        print(f"         Net Credit: ₹{so['net_credit']:.2f}/share  |  Lot Income: ₹{so.get('lot_income', 0):,.0f}")
+                        print(f"         Max Profit: ₹{so['max_profit']}/share  |  Breakeven: ₹{so['breakeven']:,.2f}")
+                    if 'delta' in so:
+                        print(f"         Delta: {so['delta']:.3f}  |  Theta: {so['theta']:.3f}")
+            elif r['symbol'] not in FNO_LOT_SIZE:
+                print(f"     ── Options: Not F&O eligible (cash-only stock) ──")
+
     else:
-        print(f"\n  ⚠️ NO BUY SIGNALS PASSED ALL 11 GATES — Stay in cash.")
+        print(f"\n  ⚠️ NO BUY SIGNALS PASSED ALL 12 GATES — Stay in cash.")
 
     # --- Gate 11: Drift Report ---
     print("\n" + "=" * 78)
@@ -1176,12 +2524,26 @@ def main():
 
     # --- Sells ---
     if sells and not quick:
-        print(f"\n  🔴 AVOID:")
+        print(f"\n  🔴 SELL / AVOID:")
         for r in sells[:5]:
             print(f"     {r['symbol']:12s} ₹{r['price']:>9,.2f}  {r['signal']}  Mom={r['features']['momentum_20d']:+.2%}  "
                   f"Regime={r['regime']['regime']}  Tail={r['tail']['risk_level']}")
+            # Stock options for SELL signals
+            vix_now = vix_val_final if vix_val_final > 0 else 14.0
+            sell_opts = stock_options_recommendation(
+                symbol=r['symbol'], price=r['price'], signal=r['signal'],
+                atr=r['atr'], confidence=r['confidence'],
+                vix_val=vix_now, kelly_pct=0, account=ACCOUNT_SIZE
+            )
+            if sell_opts:
+                for si, so in enumerate(sell_opts, 1):
+                    if si == 1:  # Show top strategy only for sells
+                        lot_sz = FNO_LOT_SIZE.get(r['symbol'], '?')
+                        print(f"       → Options [{so['type']}]: {so['legs']}  (Lot: {lot_sz}, {so['expiry']})")
+                        if 'net_debit' in so:
+                            print(f"         Cost: ₹{so.get('lot_cost', 0):,.0f}/lot  |  R:R = 1:{so.get('risk_reward', 0):.1f}")
 
-    # --- Options ---
+    # --- NIFTY Options Quick View ---
     if nifty_df is not None and vix_df is not None and not quick:
         print("\n" + "=" * 78)
         print("🎯 NIFTY OPTIONS (VRP-Guided)")
@@ -1193,13 +2555,7 @@ def main():
         print(f"  GARCH forecast: {garch_result['garch_forecast']:.1f}%" if garch_result else "  GARCH: N/A")
         print(f"  Daily move: ±{dm:.0f} pts  |  Range: {spot-dm:.0f} — {spot+dm:.0f}")
         print(f"  Regime strategy: {regime_result.get('strategy', 'N/A')}")
-
-        if vrp_r['signal'] == 'SELL_PREMIUM':
-            print(f"  📋 Iron Condor {rl-200}/{rl-100} PE + {rl+100}/{rl+200} CE")
-        elif vrp_r['signal'] == 'BUY_PREMIUM':
-            print(f"  📋 Long Straddle {rl}")
-        else:
-            print(f"  📋 Short Strangle: Sell {rl-100} PE + Sell {rl+100} CE (small)")
+        print(f"  ℹ️  For full NIFTY options analysis run: python daily_signals_v2.py --options")
 
     # --- Summary ---
     print("\n" + "=" * 78)
@@ -1211,28 +2567,53 @@ def main():
     elif avg_m < 0.75: print(f"  🟡 CAUTION: Avg risk mult {avg_m:.2f} — reduced sizing")
     else: print(f"  🟢 OK: Avg risk mult {avg_m:.2f}")
     print(f"  Regime: {regime_result['regime']}  |  Tail: {tail_result['risk_level']}  |  Drift: {drift_report['action']}")
+    if news_report:
+        nr_alerts = news_report.get('alerts', [])
+        nr_events = news_report.get('global_events_unique', [])
+        print(f"  News:   {news_report['articles_scanned']} articles  |  Global Risk: {news_report['global_risk_score']:+.3f}  |  "
+              f"Events: {', '.join(nr_events[:4]) if nr_events else 'none'}")
+        if nr_alerts:
+            for a in nr_alerts:
+                icon = "🔴" if a['severity'] == 'CRITICAL' else "🟠"
+                print(f"  {icon} NEWS ALERT: {a['type']} → {', '.join(a['affected_sectors'])}")
     print(f"  Account: ₹{ACCOUNT_SIZE:,.0f}  |  Max per trade: ₹{ACCOUNT_SIZE*0.03:,.0f} (3%)")
 
     # --- Save ---
     os.makedirs('daily_output', exist_ok=True)
     ds = datetime.now().strftime('%Y%m%d')
     out = {
-        'date': ds, 'version': 'V8_FULL_11GATE',
+        'date': ds, 'version': 'V8_FULL_12GATE',
         'nifty': float(spot), 'vix': float(vix_val_final),
         'regime': regime_result, 'tail_risk': tail_result,
         'drift': {k: v for k, v in drift_report.items() if k in ['action', 'risk_mult', 'reason']},
         'macro_avg': float(avg_m),
         'neural_active': neural.available,
+        'news_intelligence': {
+            'global_risk_score': news_report['global_risk_score'] if news_report else None,
+            'articles_scanned': news_report['articles_scanned'] if news_report else 0,
+            'global_events': news_report.get('global_events_unique', []) if news_report else [],
+            'sector_multipliers': news_report.get('sector_multipliers', {}) if news_report else {},
+            'alerts': news_report.get('alerts', []) if news_report else [],
+        },
         'buys': [{
             'symbol': r['symbol'], 'price': r['price'], 'signal': r['signal'],
             'kelly_pct': r['kelly']['pct'], 'kelly_amount': r['kelly']['amount'],
             'combined_mult': r['combined_mult'], 'macro_mult': r['macro_mult'],
+            'news_mult': r.get('news_mult', 1.0), 'news_sector': r.get('news_sector', ''),
             'regime': r['regime']['regime'], 'tail': r['tail']['risk_level'],
             'sl': r['price'] - 1.5 * r['atr'],
             'target1': r['price'] + 2.0 * r['atr'],
+            'fundamental_score': r.get('fundamental', {}).get('score'),
+            'fundamental_grade': r.get('fundamental', {}).get('grade'),
+            'fno_lot': FNO_LOT_SIZE.get(r['symbol']),
+            'options': stock_options_recommendation(
+                symbol=r['symbol'], price=r['price'], signal=r['signal'],
+                atr=r['atr'], confidence=r['confidence'],
+                vix_val=vix_val_final if vix_val_final > 0 else 14.0,
+            ) if r['symbol'] in FNO_LOT_SIZE else None,
         } for r in buys],
         'sells': [r['symbol'] for r in sells],
-        'blocked': [r['symbol'] for r in blocked],
+        'blocked': [{'symbol': r['symbol'], 'reason': r.get('block_reason', '')} for r in blocked],
         'total_scanned': len(results),
     }
     fname = f'daily_output/signals_{ds}_v2.json'

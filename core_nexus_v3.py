@@ -337,6 +337,8 @@ class CoreNexusV3:
                 "garch_vol": garch_vol, "zscore": zscore,
             },
             "feature_vector_nonzero": int(np.count_nonzero(fv)),
+            "_feature_vector": fv,              # For A2C buffer — stored by DriftAwareCoreNexus
+            "_action_idx": a2c_action_idx,      # For A2C buffer — the action index chosen
             "type": "A2C-Primary+Confirmation", "timestamp": datetime.now().isoformat(),
         }
 

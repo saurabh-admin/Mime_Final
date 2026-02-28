@@ -164,12 +164,14 @@ class DriftAwareCoreNexus:
         signal = self.nexus.generate_signal(prices, volumes, symbol)
         self._total_signals += 1
 
-        # Store for later outcome validation
+        # Store for later outcome validation + A2C learning
         if symbol:
             self._pending_signals[symbol] = {
                 "action": signal["action"],
                 "price": signal.get("close", 0),
                 "tick": self._total_signals,
+                "_feature_vector": signal.get("_feature_vector"),  # For A2C buffer
+                "_action_idx": signal.get("_action_idx"),          # For A2C buffer
             }
 
         # ── Assess policy health ──
@@ -212,6 +214,8 @@ class DriftAwareCoreNexus:
             symbol: Asset symbol.
             reward: Realized P&L or reward signal.
             state/action/next_state/done: For A2C training buffer.
+                If not provided, uses the stored feature vector from the
+                most recent generate_signal() call for this symbol.
         """
         # ── Feed reward to ADWIN ──
         reward_drifted = self._reward_adwin.update(reward)
@@ -222,10 +226,16 @@ class DriftAwareCoreNexus:
                 self._reward_adwin.mean,
             )
 
-        # ── Track accuracy ──
+        # ── Track accuracy + retrieve stored A2C state ──
+        stored_state = None
+        stored_action = None
         if symbol in self._pending_signals:
             pending = self._pending_signals.pop(symbol)
             predicted_action = pending["action"]
+
+            # Retrieve stored feature vector and action for A2C buffer
+            stored_state = pending.get("_feature_vector")
+            stored_action = pending.get("_action_idx")
 
             # Simple accuracy: did the signal direction match the reward sign?
             if predicted_action == "BUY":
@@ -243,8 +253,17 @@ class DriftAwareCoreNexus:
                 )
 
         # ── Forward to A2C buffer ──
-        if state is not None and next_state is not None and action is not None:
-            self.nexus.record_outcome(state, action, reward, next_state, done)
+        # Use explicitly provided state/action/next_state if available,
+        # otherwise fall back to stored feature vector from generate_signal().
+        # Trade closure = episode end (done=True), so next_state ≈ state
+        # (the γ·V(s') term is zeroed by done=True anyway).
+        a2c_state = state if state is not None else stored_state
+        a2c_action = action if action is not None else stored_action
+        a2c_next = next_state if next_state is not None else a2c_state
+        a2c_done = done if state is not None else True  # Stored signals → episode over
+
+        if a2c_state is not None and a2c_action is not None and a2c_next is not None:
+            self.nexus.record_outcome(a2c_state, a2c_action, reward, a2c_next, a2c_done)
 
     def train(self, force: bool = False) -> dict:
         """

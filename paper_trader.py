@@ -149,7 +149,7 @@ class PaperTrader:
             f"Capital: ₹{self.capital:,.0f}\n"
             f"Pipeline: v4.0 A2C-Primary LONG-Only\n"
             f"Universe: {len(NIFTY50_STOCKS)} NIFTY50 stocks\n"
-            f"Max positions: {self.rampup.current_max_positions()}\n"
+            f"Max positions: {self.rampup.current_max_positions}\n"
             f"Date: {self.start_date}"
         )
         send_telegram(msg)
@@ -159,7 +159,7 @@ class PaperTrader:
             "status": "STARTED",
             "capital": self.capital,
             "start_date": self.start_date,
-            "max_positions": self.rampup.current_max_positions(),
+            "max_positions": self.rampup.current_max_positions,
         }
 
     def stop(self) -> dict:
@@ -212,12 +212,12 @@ class PaperTrader:
         )
         scan_result["dd_status"] = dd_status
 
-        if dd_status.get("state") == "HALTED":
+        if not dd_status.get("can_trade", True):
             scan_result["signals_filtered"] = len(NIFTY50_STOCKS)
             self._log_daily(scan_result)
             send_telegram(
-                f"🛑 Paper Trading: DD HALT active\n"
-                f"DD: {dd_status.get('drawdown_pct', 0):.1%}\n"
+                f"🛑 Paper Trading: DD HALT active ({dd_status.get('state', 'HALTED')})\n"
+                f"DD: {dd_status.get('dd_pct', 0):.1f}%\n"
                 f"No new trades until recovery below {DD_RECOVERY_RESUME:.0%}"
             )
             self._save_state()
@@ -225,7 +225,7 @@ class PaperTrader:
 
         # ── Step 3: Generate signals ─────────────────────────
         engine = self._get_signal_engine()
-        max_pos = self.rampup.current_max_positions()
+        max_pos = self.rampup.current_max_positions
         available_slots = max_pos - len(self.positions)
 
         if available_slots <= 0:
@@ -246,7 +246,9 @@ class PaperTrader:
                 if df.empty or len(df) < 60:
                     continue
 
-                signal = engine.generate_signal(symbol, df)
+                prices = df["Close"].values
+                volumes = df["Volume"].values if "Volume" in df.columns else None
+                signal = engine.generate_signal(prices, volumes, symbol)
 
                 if signal.get("action") in ("BUY", "LONG"):
                     scan_result["signals_generated"] += 1
@@ -273,7 +275,7 @@ class PaperTrader:
             sector_ok = self.sector_limiter.can_add_position(
                 sector=sector,
                 current_positions=current_sectors,
-                total_positions=len(self.positions) + len(entries),
+                max_total=self.rampup.current_max_positions,
             )
             if not sector_ok.get("allowed", False):
                 scan_result["signals_filtered"] += 1
@@ -510,7 +512,7 @@ class PaperTrader:
             },
             "positions": {
                 "open": len(self.positions),
-                "max_allowed": self.rampup.current_max_positions(),
+                "max_allowed": self.rampup.current_max_positions,
                 "rampup_stage": self.rampup.summary(),
                 "details": list(self.positions.values()),
             },

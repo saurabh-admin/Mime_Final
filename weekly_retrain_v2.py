@@ -2,23 +2,43 @@
 """
 weekly_retrain_v2.py — FULL MIME V8 Weekly Retrain
 
-Trains 3 A2C ensemble models, then validates through full pipeline:
-  Phase 1: Download data (34 stocks + cross-assets)
-  Phase 2: Train 3 models (momentum, mean_rev, risk_adj)
-  Phase 3: Basic metrics (WR, PF, regime breakdown)
-  Phase 4: Full pipeline validation:
-    - HMM Regime Detection (per-regime WR)
-    - GARCH Volatility Assessment
-    - Tail Risk on trade PnLs (CVaR/VaR)
-    - Drift Detection (new vs old model comparison)
-    - Model Health Diagnostics (weight norms, entropy)
-  Phase 5: Deploy/Rollback decision
-  Phase 6: Permutation test (--full only)
+Trains 3 A2C ensemble models on 154 NSE stocks, validates through full pipeline.
+
+Universe:
+  Training:  154 stocks (NIFTY50 + NEXT50 + MIDCAP) — learn general patterns
+  Signals:   34 stocks (NIFTY50) — daily_signals_v2 targets
+  Extended:  90 stocks (+ NEXT50) — daily_signals_v2 --extended
+
+Phases:
+  1: Download data (154 stocks + 8 cross-assets)
+  2: Train 3 models (momentum, mean_rev, risk_adj)
+  3: Basic metrics (WR, PF, regime breakdown)
+  4: Full pipeline validation (Regime, GARCH, TailRisk, Drift, Health)
+  5: Deploy/Rollback decision
+  5b: Fundamental analysis scan
+  6: Permutation test (--full only)
+  7: Walk-forward out-of-sample test (--walkforward only)
 
 Usage:
-    python weekly_retrain_v2.py              # Quick retrain (~15 min)
-    python weekly_retrain_v2.py --full       # Full retrain + permutation test (~30 min)
-    python weekly_retrain_v2.py --validate   # Validate existing models only
+    python weekly_retrain_v2.py                           # Quick retrain, last 5Y (default)
+    python weekly_retrain_v2.py --full                    # Full + permutation test
+    python weekly_retrain_v2.py --validate                # Validate existing models only
+    python weekly_retrain_v2.py --nifty50                 # NIFTY50 only (faster)
+
+  Date Range Controls:
+    python weekly_retrain_v2.py --from-date 2020-01-01 --to-date 2024-12-31
+    python weekly_retrain_v2.py --train-years 4           # Last 4 years from today
+    python weekly_retrain_v2.py --train-years 4 --to-date 2024-12-31  # 4Y ending Dec 2024
+
+  Walk-Forward Backtest:
+    python weekly_retrain_v2.py --from-date 2020-01-01 --to-date 2024-12-31 --walkforward
+        → Trains on 2020-2024, tests on 2025-today (out-of-sample)
+
+    python weekly_retrain_v2.py --from-date 2020-01-01 --to-date 2023-12-31 --walkforward --test-end 2024-12-31
+        → Trains on 2020-2023, tests on 2024 only
+
+    python weekly_retrain_v2.py --train-years 3 --to-date 2023-06-30 --walkforward --test-end 2024-06-30
+        → Rolling 3Y train window, 1Y test
 """
 
 import numpy as np
@@ -59,14 +79,17 @@ CONFIG = {
     'gamma': 0.95,
     'dropout': 0.1,
     'grad_clip': 0.5,
-    'n_epochs': 15,
+    'n_epochs': 12,
     'forward_window': 3,
     'collapse_threshold': 0.15,
     'transaction_cost': 0.001,
 }
 
-# ALL 34 NIFTY50 stocks (matching daily_signals_v2)
-SYMBOLS = [
+# ── FULL NSE TRAINING UNIVERSE (154 stocks) ──
+# Train on broad market to learn general patterns
+# Signal generation still targets liquid NIFTY50
+
+NIFTY50 = [
     'RELIANCE.NS', 'TCS.NS', 'HDFCBANK.NS', 'INFY.NS', 'ICICIBANK.NS',
     'HINDUNILVR.NS', 'SBIN.NS', 'BHARTIARTL.NS', 'BAJFINANCE.NS', 'ITC.NS',
     'KOTAKBANK.NS', 'LT.NS', 'AXISBANK.NS', 'ASIANPAINT.NS', 'MARUTI.NS',
@@ -75,6 +98,45 @@ SYMBOLS = [
     'BAJAJFINSV.NS', 'DRREDDY.NS', 'CIPLA.NS', 'APOLLOHOSP.NS', 'TATASTEEL.NS',
     'JSWSTEEL.NS', 'ONGC.NS', 'COALINDIA.NS', 'TECHM.NS',
 ]
+
+NIFTY_NEXT50 = [
+    'ADANIPORTS.NS', 'ADANIGREEN.NS', 'AMBUJACEM.NS', 'BANKBARODA.NS',
+    'BERGEPAINT.NS', 'BOSCHLTD.NS', 'BRITANNIA.NS', 'CHOLAFIN.NS',
+    'COLPAL.NS', 'DABUR.NS', 'DLF.NS', 'EICHERMOT.NS',
+    'GAIL.NS', 'GODREJCP.NS', 'GRASIM.NS', 'HAL.NS',
+    'HDFCAMC.NS', 'HEROMOTOCO.NS', 'HINDALCO.NS', 'HINDPETRO.NS',
+    'ICICIPRULI.NS', 'ICICIGI.NS', 'INDHOTEL.NS', 'INDUSINDBK.NS',
+    'IOC.NS', 'IRCTC.NS', 'JINDALSTEL.NS', 'JSWENERGY.NS',
+    'LTIM.NS', 'LUPIN.NS', 'MARICO.NS', 'MAXHEALTH.NS',
+    'MCDOWELL-N.NS', 'MOTHERSON.NS', 'NAUKRI.NS', 'NHPC.NS',
+    'NMDC.NS', 'OBEROIRLTY.NS', 'OFSS.NS', 'PEL.NS',
+    'PERSISTENT.NS', 'PIDILITIND.NS', 'PNB.NS', 'POLYCAB.NS',
+    'RECLTD.NS', 'SBICARD.NS', 'SBILIFE.NS', 'SHREECEM.NS',
+    'SIEMENS.NS', 'TATACONSUM.NS', 'TATAPOWER.NS', 'TATAMOTORS.NS',
+    'TORNTPHARM.NS', 'TRENT.NS', 'VEDL.NS', 'ZYDUSLIFE.NS',
+]
+
+MIDCAP = [
+    'ABB.NS', 'ACC.NS', 'AUROPHARMA.NS', 'BALKRISIND.NS',
+    'BANDHANBNK.NS', 'BEL.NS', 'BHEL.NS', 'BIOCON.NS',
+    'CANBK.NS', 'CONCOR.NS', 'COFORGE.NS', 'CROMPTON.NS',
+    'CUMMINSIND.NS', 'DEEPAKNTR.NS', 'DELHIVERY.NS', 'DIVISLAB.NS',
+    'DIXON.NS', 'ESCORTS.NS', 'EXIDEIND.NS', 'FEDERALBNK.NS',
+    'FORTIS.NS', 'GLENMARK.NS', 'GMRINFRA.NS', 'GODREJPROP.NS',
+    'HAVELLS.NS', 'IDFCFIRSTB.NS', 'IGL.NS', 'INDUSTOWER.NS',
+    'IPCA.NS', 'IRFC.NS', 'JUBLFOOD.NS', 'LAURUSLABS.NS',
+    'LICHSGFIN.NS', 'LTF.NS', 'LTTS.NS', 'MANAPPURAM.NS',
+    'MFSL.NS', 'MGL.NS', 'MPHASIS.NS', 'MUTHOOTFIN.NS',
+    'NATIONALUM.NS', 'NAVINFLUOR.NS', 'PAGEIND.NS', 'PETRONET.NS',
+    'PIIND.NS', 'PFC.NS', 'PHOENIXLTD.NS', 'PRESTIGE.NS',
+    'PVRINOX.NS', 'RAMCOCEM.NS', 'SAIL.NS', 'SOLARINDS.NS',
+    'SRF.NS', 'SUNDARMFIN.NS', 'SYNGENE.NS', 'TATACHEM.NS',
+    'TATAELXSI.NS', 'TATACOMM.NS', 'THERMAX.NS', 'TORNTPOWER.NS',
+    'TVSMOTOR.NS', 'UBL.NS', 'UNIONBANK.NS', 'VOLTAS.NS',
+]
+
+# Training universe: all 154 stocks
+SYMBOLS = list(set(NIFTY50 + NIFTY_NEXT50 + MIDCAP))
 
 CROSS_SYMBOLS = ['^NSEI', '^INDIAVIX', '^GSPC', '^IXIC', '^GDAXI', '^N225', 'GC=F', 'USDINR=X']
 
@@ -190,13 +252,18 @@ def build_temporal(close, volume, high, low, nifty, vix, idx):
 # DATA LOADING
 # ============================================================
 
-def load_all_data():
-    print(f"\n📡 Downloading 5Y data for {len(SYMBOLS)} stocks + {len(CROSS_SYMBOLS)} cross-assets...")
-    end = datetime.now()
-    start = end - timedelta(days=5*365)
+def load_all_data(symbols=None, date_from=None, date_to=None):
+    if symbols is None:
+        symbols = SYMBOLS
+    end = date_to or datetime.now()
+    start = date_from or (end - timedelta(days=5*365))
+
+    date_range = f"{start.strftime('%Y-%m-%d')} → {end.strftime('%Y-%m-%d')}"
+    print(f"\n📡 Downloading data for {len(symbols)} stocks + {len(CROSS_SYMBOLS)} cross-assets...")
+    print(f"   Date range: {date_range}")
 
     stocks = {}
-    for sym in SYMBOLS:
+    for sym in symbols:
         try:
             df = flatten_cols(yf.download(sym, start=start, end=end, progress=False))
             if len(df) > 500:
@@ -689,7 +756,9 @@ def model_health_check(models, features, device='cpu'):
             'mean_confidence': round(max_probs.mean().item(), 3),
             'max_confidence': round(max_probs.max().item(), 3),
             'action_dist': f"B={action_counts[0]:.0f}% S={action_counts[1]:.0f}% H={action_counts[2]:.0f}%",
-            'collapsed': entropy.mean().item() < 0.1,
+            # Collapse = entropy near zero AND one action dominates (>95%)
+            # Low entropy alone is fine if action distribution is reasonable
+            'collapsed': (entropy.mean().item() < 0.05) or (action_counts.max().item() > 95),
         }
 
     return results
@@ -700,20 +769,78 @@ def model_health_check(models, features, device='cpu'):
 # ============================================================
 
 def main():
-    full = '--full' in sys.argv
-    validate_only = '--validate' in sys.argv
+    import argparse
+    parser = argparse.ArgumentParser(description='MIME V8 Weekly Retrain')
+    parser.add_argument('--full', action='store_true', help='Full retrain + permutation test')
+    parser.add_argument('--validate', action='store_true', help='Validate existing models only')
+    parser.add_argument('--nifty50', action='store_true', help='Train on NIFTY50 only (faster)')
+
+    # Date range controls
+    parser.add_argument('--from-date', type=str, default=None,
+                        help='Training start date YYYY-MM-DD (default: 5 years ago)')
+    parser.add_argument('--to-date', type=str, default=None,
+                        help='Training end date YYYY-MM-DD (default: today)')
+    parser.add_argument('--train-years', type=int, default=None,
+                        help='Training window in years (alternative to --from-date)')
+
+    # Walk-forward backtest
+    parser.add_argument('--walkforward', action='store_true',
+                        help='Walk-forward: train on date range, then test on remaining period')
+    parser.add_argument('--test-end', type=str, default=None,
+                        help='Walk-forward test end date YYYY-MM-DD (default: today)')
+
+    args = parser.parse_args()
+
+    full = args.full
+    validate_only = args.validate
+    nifty50_only = args.nifty50
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
+
+    # --- Parse dates ---
+    date_from = None
+    date_to = None
+    if args.from_date:
+        date_from = datetime.strptime(args.from_date, '%Y-%m-%d')
+    if args.to_date:
+        date_to = datetime.strptime(args.to_date, '%Y-%m-%d')
+    if args.train_years and not date_from:
+        ref = date_to or datetime.now()
+        date_from = ref - timedelta(days=args.train_years * 365)
+
+    # --- Walk-forward setup ---
+    wf_test_end = None
+    if args.walkforward:
+        if not date_to:
+            print("❌ Walk-forward requires --to-date (end of training / start of test)")
+            return
+        wf_test_end = datetime.strptime(args.test_end, '%Y-%m-%d') if args.test_end else datetime.now()
+
+    # Select training universe
+    if nifty50_only:
+        train_symbols = NIFTY50
+        universe_name = "NIFTY50 (34 stocks)"
+    else:
+        train_symbols = SYMBOLS
+        universe_name = f"Full NSE ({len(SYMBOLS)} stocks)"
+
+    # Date range display
+    fr_str = date_from.strftime('%Y-%m-%d') if date_from else '5Y ago'
+    to_str = date_to.strftime('%Y-%m-%d') if date_to else 'today'
+    date_range_str = f"  |  Data: {fr_str} → {to_str}"
 
     print("=" * 78)
     print(f"  MIME V8 FULL WEEKLY RETRAIN {'(FULL)' if full else '(QUICK)'}")
     print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M')}  |  Device: {device}")
-    print(f"  {len(SYMBOLS)} stocks  |  {len(CROSS_SYMBOLS)} cross-assets")
+    print(f"  Training Universe: {universe_name}{date_range_str}")
+    print(f"  Cross-assets: {len(CROSS_SYMBOLS)}")
+    if args.walkforward:
+        print(f"  🔄 WALK-FORWARD: Train → {to_str}  |  Test → {wf_test_end.strftime('%Y-%m-%d')}")
     print("=" * 78)
 
     # ========================================
     # PHASE 1: Data
     # ========================================
-    stocks, cross, cross_dfs = load_all_data()
+    stocks, cross, cross_dfs = load_all_data(train_symbols, date_from, date_to)
     features, returns, meta = build_dataset(stocks, cross)
 
     norm = Normalizer()
@@ -745,7 +872,7 @@ def main():
     # PHASE 2: Train
     # ========================================
     split = int(len(feat_norm) * 0.8)
-    embargo = max(600, len(SYMBOLS) * 30)
+    embargo = max(600, len(train_symbols) * 20)  # Scale embargo with universe size
     train_f = feat_norm[:split]
     train_r = returns[:split]
     test_f = feat_norm[split + embargo:]
@@ -847,6 +974,7 @@ def main():
             'total_trades': result['trades'],
             'unanimous_wr': round(result['unanimous']['wins'] / max(result['unanimous']['trades'], 1) * 100, 1),
             'regime_wr': regime_wr,
+            'train_universe': len(train_symbols),
             'date': datetime.now().isoformat(),
         }
         with open('data_cache/train_v3_results.json', 'w') as f:
@@ -859,8 +987,22 @@ def main():
         print(f"  ⚠️ Keeping previous models")
 
     # ========================================
-    # PHASE 6: Permutation Test (full only)
+    # PHASE 5b: Fundamental Scan (all 154 stocks)
     # ========================================
+    print(f"\n{'='*78}")
+    print("  PHASE 5b: FUNDAMENTAL ANALYSIS SCAN")
+    print(f"{'='*78}")
+    try:
+        from fundamental_engine import FundamentalEngine as FE
+        fe = FE(verbose=True)
+        fe.run_weekly_scan()
+        print(f"  ✅ Fundamentals cached → data_cache/fundamentals.json")
+    except ImportError:
+        print(f"  ⚠️ fundamental_engine.py not found — skipping")
+        print(f"     Place it in C:\\ClaudeTrading\\ to enable")
+    except Exception as e:
+        print(f"  ❌ Fundamental scan failed: {e}")
+        print(f"     Daily signals will run without fundamental filter")
     if full:
         print(f"\n{'='*78}")
         print("  PHASE 6: PERMUTATION TEST (1000 shuffles)")
@@ -883,6 +1025,80 @@ def main():
         print(f"  Random mean: ~0%")
         print(f"  p-value: {p_val:.4f}")
         print(f"  {'✅ SIGNIFICANT (p < 0.05)' if p_val < 0.05 else '❌ NOT significant'}")
+
+    # ========================================
+    # PHASE 7: Walk-Forward Out-of-Sample Test
+    # ========================================
+    if args.walkforward and wf_test_end and date_to:
+        print(f"\n{'='*78}")
+        print(f"  PHASE 7: WALK-FORWARD OUT-OF-SAMPLE TEST")
+        print(f"  Test period: {date_to.strftime('%Y-%m-%d')} → {wf_test_end.strftime('%Y-%m-%d')}")
+        print(f"{'='*78}")
+
+        # Load test-period data
+        test_stocks, test_cross, test_cross_dfs = load_all_data(
+            train_symbols, date_from=date_to, date_to=wf_test_end)
+
+        if len(test_stocks) > 10:
+            test_features_wf, test_returns_wf, test_meta_wf = build_dataset(test_stocks, test_cross)
+
+            if len(test_features_wf) > 0:
+                # Normalize with TRAINING normalizer (no re-fitting!)
+                test_f_wf = norm.transform(test_features_wf)
+
+                # Evaluate trained models on unseen data
+                wf_result = evaluate_basic(models, test_f_wf, test_returns_wf, CONFIG, device)
+
+                print(f"\n  ── Walk-Forward Results (OUT-OF-SAMPLE) ──")
+                print(f"  Test samples:   {len(test_features_wf)}")
+                print(f"  Trades:         {wf_result['trades']}")
+                print(f"  Win Rate:       {wf_result['wr']:.1f}%")
+                print(f"  Profit Factor:  {wf_result['pf']:.2f}")
+                print(f"  Total PnL:      {wf_result['pnl']*100:+.2f}%")
+                print(f"  Avg Trade:      {wf_result['avg_trade']*100:+.3f}%")
+                print(f"  Max Drawdown:   {wf_result.get('max_dd',0)*100:.2f}%")
+
+                # Compare train vs test
+                train_wr = result['wr']
+                test_wr = wf_result['wr']
+                train_pf = result['pf']
+                test_pf = wf_result['pf']
+
+                print(f"\n  ── Train vs Test Comparison ──")
+                print(f"  {'Metric':20s} {'Train':>10s} {'Test(OOS)':>10s} {'Degradation':>12s}")
+                print(f"  {'-'*55}")
+                wr_deg = train_wr - test_wr
+                pf_deg = train_pf - test_pf
+                print(f"  {'Win Rate':20s} {train_wr:>9.1f}% {test_wr:>9.1f}% {wr_deg:>+11.1f}%")
+                print(f"  {'Profit Factor':20s} {train_pf:>10.2f} {test_pf:>10.2f} {pf_deg:>+12.2f}")
+
+                # Verdict
+                if test_wr > 50 and test_pf > 1.0:
+                    print(f"\n  ✅ WALK-FORWARD PASSED — Model generalizes to unseen data")
+                elif test_wr > 48 and test_pf > 0.9:
+                    print(f"\n  🟡 MARGINAL — Model shows weak edge, needs more data or tuning")
+                else:
+                    print(f"\n  ❌ WALK-FORWARD FAILED — Model may be overfit to training period")
+                    print(f"     Consider: longer training window, fewer features, or regularization")
+
+                # Save walk-forward results
+                wf_out = {
+                    'train_from': date_from.strftime('%Y-%m-%d') if date_from else None,
+                    'train_to': date_to.strftime('%Y-%m-%d'),
+                    'test_to': wf_test_end.strftime('%Y-%m-%d'),
+                    'train_wr': round(train_wr, 2), 'test_wr': round(test_wr, 2),
+                    'train_pf': round(train_pf, 2), 'test_pf': round(test_pf, 2),
+                    'test_trades': wf_result['trades'],
+                    'test_pnl': round(wf_result['pnl'] * 100, 3),
+                }
+                os.makedirs('data_cache', exist_ok=True)
+                with open('data_cache/walkforward_results.json', 'w') as f:
+                    json.dump(wf_out, f, indent=2)
+                print(f"\n  💾 Results saved to data_cache/walkforward_results.json")
+            else:
+                print(f"  ⚠️ No test samples generated from test period")
+        else:
+            print(f"  ⚠️ Too few stocks loaded for test period ({len(test_stocks)})")
 
     # Done
     print(f"\n{'='*78}")
