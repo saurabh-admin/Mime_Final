@@ -2148,12 +2148,6 @@ def main():
                 stock_returns = np.diff(np.log(c))
                 stock_tail = tail_risk.compute(stock_returns)
 
-                # Gate 9: Kelly
-                kelly_result = kelly.compute(
-                    win_rate=bt_wr, avg_win_pct=bt_avg_win, avg_loss_pct=bt_avg_loss,
-                    confidence=1.0, regime_mult=stock_regime['risk_mult']
-                )
-
                 # Gate 10: MacroGuard
                 clean = sym.replace('.NS', '')
                 sector = STOCK_SECTOR.get(clean, 'OTHER')
@@ -2162,10 +2156,25 @@ def main():
                 # Gate 12: News Intelligence (sector-specific)
                 eq_news_mult = news_sector_mults.get(sector, 1.0) if news_sector_mults else 1.0
 
-                # Combined mult (includes all gates)
-                combined = min(regime_risk, stock_regime['risk_mult'], macro_mult, eq_news_mult)
-                if stock_tail['risk_level'] == 'CRITICAL':
-                    combined *= 0.5
+                # Gate 9: Kelly (includes all risk gates — computed after Gate 10 & 12)
+                kelly_result = kelly.compute(
+                    win_rate=bt_wr, avg_win_pct=bt_avg_win, avg_loss_pct=bt_avg_loss,
+                    confidence=1.0, regime_mult=min(regime_risk, stock_regime['risk_mult'], macro_mult, eq_news_mult)
+                )
+
+                # Combined mult (includes all gates — same formula as main scan)
+                tail_mult = 0.5 if stock_tail['risk_level'] == 'CRITICAL' else 1.0
+                combined = max(0.10, macro_mult * regime_risk * eq_news_mult * tail_mult)
+
+                # Apply gates — block signals if risk is too high (same rules as main scan)
+                original_signal = signal
+                block_reason = ''
+                if combined < 0.30 and 'BUY' in signal:
+                    signal = 'HOLD'; conf = 'LOW'; block_reason = f'risk_mult={combined:.2f}<0.30'
+                elif combined < 0.55 and signal == 'STRONG_BUY':
+                    signal = 'BUY'; conf = 'MEDIUM'; block_reason = f'downgraded(risk={combined:.2f})'
+                elif stock_tail['risk_level'] == 'CRITICAL' and 'BUY' in signal:
+                    signal = 'HOLD'; conf = 'LOW'; block_reason = 'CRITICAL_tail'
 
                 eq_results.append({
                     'symbol': sym,
@@ -2173,6 +2182,7 @@ def main():
                     'price': float(c[-1]),
                     'chg': chg,
                     'signal': signal,
+                    'original_signal': original_signal,
                     'confidence': conf,
                     'atr': atr,
                     'features': features,
@@ -2183,6 +2193,8 @@ def main():
                     'news_mult': eq_news_mult,
                     'news_sector': sector,
                     'combined_mult': combined,
+                    'blocked': signal != original_signal,
+                    'block_reason': block_reason,
                 })
             except Exception as e:
                 print(f"  ⚠️ {sym}: {e}")
@@ -2191,9 +2203,18 @@ def main():
         eq_buys = [r for r in eq_results if 'BUY' in r['signal']]
         eq_sells = [r for r in eq_results if 'SELL' in r['signal']]
         eq_holds = [r for r in eq_results if r['signal'] == 'HOLD']
+        eq_blocked = [r for r in eq_results if r.get('blocked', False)]
 
         eq_buys.sort(key=lambda x: 0 if x['confidence'] == 'HIGH' else (1 if x['confidence'] == 'MEDIUM' else 2))
         eq_sells.sort(key=lambda x: 0 if x['confidence'] == 'HIGH' else (1 if x['confidence'] == 'MEDIUM' else 2))
+
+        # Report blocked signals
+        if eq_blocked:
+            print(f"\n  ⛔ {len(eq_blocked)} SIGNALS BLOCKED BY RISK GATES:")
+            for r in eq_blocked:
+                print(f"     {r['clean']:12s}  {r['original_signal']:>12s} → {r['signal']}  "
+                      f"(combined={r['combined_mult']:.2f}, {r['block_reason']})")
+            print(f"  ─{'─'*70}")
 
         vix_now = vix_val_final if 'vix_val_final' in dir() and vix_val_final > 0 else 14.0
         if vix_df is not None:
@@ -2282,6 +2303,8 @@ def main():
         bnf_status = "✅" if banknifty_df is not None and len(banknifty_df) > 100 else "❌"
         print(f"  BANKNIFTY Options:{bnf_status}")
         print(f"  Equity Options:   {len(eq_buys)} BUY / {len(eq_sells)} SELL / {len(eq_holds)} HOLD")
+        if eq_blocked:
+            print(f"  ⛔ Blocked:       {len(eq_blocked)} signals blocked by risk gates")
         print(f"  Regime: {regime_result['regime']}  |  Tail: {tail_result['risk_level']}")
         if news_report:
             nr_events = news_report.get('global_events_unique', [])
