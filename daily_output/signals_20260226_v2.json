@@ -1,0 +1,116 @@
+{
+  "date": "20260226",
+  "version": "V8_FULL_11GATE",
+  "nifty": 25496.55078125,
+  "vix": 13.0625,
+  "regime": {
+    "regime": "LOW_VOL_RANGE",
+    "risk_mult": 1.0,
+    "strategy": "STRANGLE",
+    "confidence": 0.6,
+    "hurst": 0.3523967844771248,
+    "method": "statistical"
+  },
+  "tail_risk": {
+    "var_95": 1.04,
+    "cvar_95": 1.47,
+    "worst_day": 3.3,
+    "risk_level": "NORMAL"
+  },
+  "drift": {
+    "action": "PASS",
+    "risk_mult": 1.0,
+    "reason": "No drift detected"
+  },
+  "macro_avg": 0.556764705882353,
+  "neural_active": false,
+  "buys": [
+    {
+      "symbol": "CIPLA",
+      "price": 1358.0999755859375,
+      "signal": "STRONG BUY",
+      "kelly_pct": 2.92,
+      "kelly_amount": 5839.0,
+      "combined_mult": 0.6000000000000001,
+      "macro_mult": 0.6000000000000001,
+      "regime": "LOW_VOL_RANGE",
+      "tail": "HIGH",
+      "sl": 1320.5024719238281,
+      "target1": 1408.22998046875
+    },
+    {
+      "symbol": "APOLLOHOSP",
+      "price": 7775.0,
+      "signal": "BUY",
+      "kelly_pct": 2.92,
+      "kelly_amount": 5839.0,
+      "combined_mult": 0.6000000000000001,
+      "macro_mult": 0.6000000000000001,
+      "regime": "LOW_VOL_TREND",
+      "tail": "MODERATE",
+      "sl": 7571.261544180749,
+      "target1": 8046.651274425667
+    },
+    {
+      "symbol": "SUNPHARMA",
+      "price": 1785.699951171875,
+      "signal": "BUY",
+      "kelly_pct": 2.92,
+      "kelly_amount": 5839.0,
+      "combined_mult": 0.6000000000000001,
+      "macro_mult": 0.6000000000000001,
+      "regime": "LOW_VOL_RANGE",
+      "tail": "HIGH",
+      "sl": 1745.832345998594,
+      "target1": 1838.856758069583
+    },
+    {
+      "symbol": "NTPC",
+      "price": 381.8999938964844,
+      "signal": "BUY",
+      "kelly_pct": 2.43,
+      "kelly_amount": 4866.0,
+      "combined_mult": 0.54,
+      "macro_mult": 0.54,
+      "regime": "HIGH_VOL_RANGE",
+      "tail": "MODERATE",
+      "sl": 370.31925878778856,
+      "target1": 397.3409740414121
+    },
+    {
+      "symbol": "MARUTI",
+      "price": 15213.0,
+      "signal": "BUY",
+      "kelly_pct": 2.92,
+      "kelly_amount": 5839.0,
+      "combined_mult": 0.6000000000000001,
+      "macro_mult": 0.6000000000000001,
+      "regime": "LOW_VOL_RANGE",
+      "tail": "MODERATE",
+      "sl": 14742.75,
+      "target1": 15840.0
+    },
+    {
+      "symbol": "JSWSTEEL",
+      "price": 1280.5999755859375,
+      "signal": "BUY",
+      "kelly_pct": 2.63,
+      "kelly_amount": 5255.0,
+      "combined_mult": 0.54,
+      "macro_mult": 0.54,
+      "regime": "LOW_VOL_RANGE",
+      "tail": "HIGH",
+      "sl": 1243.0849517822267,
+      "target1": 1330.6200073242187
+    }
+  ],
+  "sells": [
+    "INFY",
+    "HCLTECH",
+    "TCS",
+    "HDFCBANK",
+    "COALINDIA"
+  ],
+  "blocked": [],
+  "total_scanned": 34
+}

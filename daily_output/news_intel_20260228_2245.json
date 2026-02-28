@@ -1,0 +1,84 @@
+{
+  "timestamp": "2026-02-28T22:45:42.491528",
+  "articles_scanned": 379,
+  "global_risk_score": -0.545,
+  "global_events_unique": [
+    "OIL_CRISIS",
+    "TRADE_WAR",
+    "RATE_CUT",
+    "CONFLICT_ESCALATION",
+    "CHINA_SLOWDOWN",
+    "FII_EXODUS"
+  ],
+  "sector_multipliers": {
+    "Banking": 0.805,
+    "IT": 0.585,
+    "Energy": 0.665,
+    "Metals": 0.725,
+    "Auto": 0.765,
+    "Pharma": 1.0,
+    "FMCG": 0.625,
+    "FinServ": 0.805,
+    "Infra": 1.0,
+    "Consumer": 1.0,
+    "Chemicals": 0.825,
+    "Defence": 0.89,
+    "Telecom": 1.0,
+    "Travel": 1.0
+  },
+  "alerts": [
+    {
+      "type": "OIL_CRISIS",
+      "severity": "CRITICAL",
+      "impact": -0.25,
+      "affected_sectors": [
+        "Energy",
+        "Auto",
+        "FMCG",
+        "Travel"
+      ]
+    },
+    {
+      "type": "TRADE_WAR",
+      "severity": "HIGH",
+      "impact": -0.15,
+      "affected_sectors": [
+        "IT",
+        "Metals",
+        "Chemicals",
+        "Auto"
+      ]
+    },
+    {
+      "type": "RATE_CUT",
+      "severity": "HIGH",
+      "impact": 0.15,
+      "affected_sectors": [
+        "Banking",
+        "FinServ",
+        "Infra",
+        "Auto"
+      ]
+    },
+    {
+      "type": "CONFLICT_ESCALATION",
+      "severity": "CRITICAL",
+      "impact": -0.3,
+      "affected_sectors": [
+        "Energy",
+        "Defence",
+        "Travel"
+      ]
+    },
+    {
+      "type": "FII_EXODUS",
+      "severity": "HIGH",
+      "impact": -0.2,
+      "affected_sectors": [
+        "Banking",
+        "FinServ",
+        "IT"
+      ]
+    }
+  ]
+}

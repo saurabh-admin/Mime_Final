@@ -1,0 +1,306 @@
+{
+  "timestamp": "2026-02-28T22:44:38.503898",
+  "articles_scanned": 379,
+  "global_risk_score": -0.545,
+  "global_events_unique": [
+    "FII_EXODUS",
+    "CONFLICT_ESCALATION",
+    "OIL_CRISIS",
+    "CHINA_SLOWDOWN",
+    "TRADE_WAR",
+    "RATE_CUT"
+  ],
+  "sector_multipliers": {
+    "Banking": 0.805,
+    "IT": 0.585,
+    "Energy": 0.665,
+    "Metals": 0.725,
+    "Auto": 0.765,
+    "Pharma": 1.0,
+    "FMCG": 0.625,
+    "FinServ": 0.805,
+    "Infra": 1.0,
+    "Consumer": 1.0,
+    "Chemicals": 0.825,
+    "Defence": 0.89,
+    "Telecom": 1.0,
+    "Travel": 1.0
+  },
+  "sector_scores": {
+    "Banking": {
+      "sentiment": -0.177,
+      "article_count": 63,
+      "positive_hits": 23,
+      "negative_hits": 0,
+      "event_adjustment": -0.095,
+      "risk_mult": 0.805,
+      "signal": "NEUTRAL"
+    },
+    "IT": {
+      "sentiment": -0.31,
+      "article_count": 14,
+      "positive_hits": 0,
+      "negative_hits": 1,
+      "event_adjustment": -0.215,
+      "risk_mult": 0.585,
+      "signal": "BEARISH"
+    },
+    "Energy": {
+      "sentiment": -0.402,
+      "article_count": 52,
+      "positive_hits": 0,
+      "negative_hits": 0,
+      "event_adjustment": -0.135,
+      "risk_mult": 0.665,
+      "signal": "BEARISH"
+    },
+    "Metals": {
+      "sentiment": -0.21,
+      "article_count": 33,
+      "positive_hits": 4,
+      "negative_hits": 0,
+      "event_adjustment": -0.175,
+      "risk_mult": 0.725,
+      "signal": "BEARISH"
+    },
+    "Auto": {
+      "sentiment": -0.057,
+      "article_count": 72,
+      "positive_hits": 0,
+      "negative_hits": 0,
+      "event_adjustment": -0.235,
+      "risk_mult": 0.765,
+      "signal": "NEUTRAL"
+    },
+    "Pharma": {
+      "sentiment": -0.031,
+      "article_count": 22,
+      "positive_hits": 0,
+      "negative_hits": 1,
+      "event_adjustment": 0.03,
+      "risk_mult": 1.0,
+      "signal": "NEUTRAL"
+    },
+    "FMCG": {
+      "sentiment": -0.322,
+      "article_count": 12,
+      "positive_hits": 0,
+      "negative_hits": 4,
+      "event_adjustment": -0.175,
+      "risk_mult": 0.625,
+      "signal": "BEARISH"
+    },
+    "FinServ": {
+      "sentiment": -0.12,
+      "article_count": 12,
+      "positive_hits": 8,
+      "negative_hits": 1,
+      "event_adjustment": -0.095,
+      "risk_mult": 0.805,
+      "signal": "NEUTRAL"
+    },
+    "Infra": {
+      "sentiment": -0.098,
+      "article_count": 44,
+      "positive_hits": 0,
+      "negative_hits": 0,
+      "event_adjustment": 0.045,
+      "risk_mult": 1.0,
+      "signal": "NEUTRAL"
+    },
+    "Consumer": {
+      "sentiment": -0.0,
+      "article_count": 7,
+      "positive_hits": 0,
+      "negative_hits": 0,
+      "event_adjustment": 0.0,
+      "risk_mult": 1.0,
+      "signal": "NEUTRAL"
+    },
+    "Chemicals": {
+      "sentiment": 0.059,
+      "article_count": 1,
+      "positive_hits": 0,
+      "negative_hits": 0,
+      "event_adjustment": -0.175,
+      "risk_mult": 0.825,
+      "signal": "NEUTRAL"
+    },
+    "Defence": {
+      "sentiment": -0.371,
+      "article_count": 25,
+      "positive_hits": 0,
+      "negative_hits": 0,
+      "event_adjustment": 0.09,
+      "risk_mult": 0.89,
+      "signal": "BEARISH"
+    },
+    "Telecom": {
+      "sentiment": 0.059,
+      "article_count": 1,
+      "positive_hits": 0,
+      "negative_hits": 0,
+      "event_adjustment": 0.0,
+      "risk_mult": 1.0,
+      "signal": "NEUTRAL"
+    },
+    "Travel": {
+      "sentiment": 0.0,
+      "article_count": 0,
+      "positive_hits": 0,
+      "negative_hits": 0,
+      "risk_mult": 1.0,
+      "signal": "NO_NEWS"
+    }
+  },
+  "alerts": [
+    {
+      "type": "FII_EXODUS",
+      "severity": "HIGH",
+      "impact": -0.2,
+      "affected_sectors": [
+        "Banking",
+        "FinServ",
+        "IT"
+      ]
+    },
+    {
+      "type": "CONFLICT_ESCALATION",
+      "severity": "CRITICAL",
+      "impact": -0.3,
+      "affected_sectors": [
+        "Energy",
+        "Defence",
+        "Travel"
+      ]
+    },
+    {
+      "type": "OIL_CRISIS",
+      "severity": "CRITICAL",
+      "impact": -0.25,
+      "affected_sectors": [
+        "Energy",
+        "Auto",
+        "FMCG",
+        "Travel"
+      ]
+    },
+    {
+      "type": "TRADE_WAR",
+      "severity": "HIGH",
+      "impact": -0.15,
+      "affected_sectors": [
+        "IT",
+        "Metals",
+        "Chemicals",
+        "Auto"
+      ]
+    },
+    {
+      "type": "RATE_CUT",
+      "severity": "HIGH",
+      "impact": 0.15,
+      "affected_sectors": [
+        "Banking",
+        "FinServ",
+        "Infra",
+        "Auto"
+      ]
+    }
+  ],
+  "top_stories_count": 20,
+  "top_stories": [
+    {
+      "title": "FIIs pour Rs 22,615 crore into Indian equities in February. Can Iran-Israel conflict flip the trend?",
+      "sentiment": -0.182,
+      "urgency": "HIGH",
+      "sectors": [
+        "Auto",
+        "Defence"
+      ]
+    },
+    {
+      "title": "Iran-Israel war: Up 20% in 2026, crude oil stares at $80 a barrel",
+      "sentiment": -0.571,
+      "urgency": "CRITICAL",
+      "sectors": [
+        "Energy"
+      ]
+    },
+    {
+      "title": "Iran-Israel tensions likely to trigger choppy trade on Monday. What should investors do?",
+      "sentiment": -0.091,
+      "urgency": "HIGH",
+      "sectors": [
+        "Energy",
+        "Infra"
+      ]
+    },
+    {
+      "title": "Vanguard\u2019s India portfolio shines: 12 stocks rally up to 120% in FY26, 8 fresh Q3 picks",
+      "sentiment": 0.6,
+      "urgency": "LOW",
+      "sectors": [
+        "Auto",
+        "Infra"
+      ]
+    },
+    {
+      "title": "Iran-Israel conflict: Expect a gap-up opening in gold and silver. Here's how to trade bullion on Monday",
+      "sentiment": -0.636,
+      "urgency": "HIGH",
+      "sectors": [
+        "Infra"
+      ]
+    },
+    {
+      "title": "Bharat Electronics announces record date for interim dividend of Rs 1.95 per share",
+      "sentiment": 0.545,
+      "urgency": "LOW",
+      "sectors": [
+        "Auto",
+        "Infra",
+        "Consumer"
+      ]
+    },
+    {
+      "title": "Crypto trend-following trade finds relief after sharp selloff",
+      "sentiment": -0.818,
+      "urgency": "HIGH",
+      "sectors": [
+        "FMCG"
+      ]
+    },
+    {
+      "title": "Opportunities in smallcap and midcap stocks increasing: WhiteOak's Trupti Agrawal",
+      "sentiment": -0.182,
+      "urgency": "CRITICAL",
+      "sectors": [
+        "Auto",
+        "Pharma",
+        "Infra",
+        "Consumer"
+      ]
+    },
+    {
+      "title": "New era of trade volatility: What the court\u2019s decision and Trump\u2019s tariff pivot mean for commodities",
+      "sentiment": -0.5,
+      "urgency": "HIGH",
+      "sectors": [
+        "Energy",
+        "Metals",
+        "Auto"
+      ]
+    },
+    {
+      "title": "Titan Company shines, Britannia Industries steadies: consumer stocks back in play",
+      "sentiment": 0.727,
+      "urgency": "LOW",
+      "sectors": [
+        "Auto",
+        "FMCG",
+        "Consumer"
+      ]
+    }
+  ]
+}

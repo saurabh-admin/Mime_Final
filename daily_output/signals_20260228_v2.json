@@ -1,0 +1,141 @@
+{
+  "date": "20260228",
+  "version": "V8_FULL_12GATE",
+  "nifty": 25178.650390625,
+  "vix": 13.699999809265137,
+  "regime": {
+    "regime": "LOW_VOL_RANGE",
+    "risk_mult": 1.0,
+    "strategy": "STRANGLE",
+    "confidence": 0.6,
+    "hurst": 0.3363938786226951,
+    "method": "statistical"
+  },
+  "tail_risk": {
+    "var_95": 1.06,
+    "cvar_95": 1.48,
+    "worst_day": 3.3,
+    "risk_level": "NORMAL"
+  },
+  "drift": {
+    "action": "PASS",
+    "risk_mult": 1.0,
+    "reason": "No drift detected"
+  },
+  "macro_avg": 0.18353743566176473,
+  "neural_active": false,
+  "news_intelligence": {
+    "global_risk_score": -0.545,
+    "articles_scanned": 379,
+    "global_events": [
+      "OIL_CRISIS",
+      "RATE_CUT",
+      "CONFLICT_ESCALATION",
+      "FII_EXODUS",
+      "TRADE_WAR",
+      "CHINA_SLOWDOWN"
+    ],
+    "sector_multipliers": {
+      "Banking": 0.805,
+      "IT": 0.585,
+      "Energy": 0.665,
+      "Metals": 0.725,
+      "Auto": 0.765,
+      "Pharma": 1.0,
+      "FMCG": 0.625,
+      "FinServ": 0.805,
+      "Infra": 1.0,
+      "Consumer": 1.0,
+      "Chemicals": 0.825,
+      "Defence": 0.89,
+      "Telecom": 1.0,
+      "Travel": 1.0
+    },
+    "alerts": [
+      {
+        "type": "OIL_CRISIS",
+        "severity": "CRITICAL",
+        "impact": -0.25,
+        "affected_sectors": [
+          "Energy",
+          "Auto",
+          "FMCG",
+          "Travel"
+        ]
+      },
+      {
+        "type": "RATE_CUT",
+        "severity": "HIGH",
+        "impact": 0.15,
+        "affected_sectors": [
+          "Banking",
+          "FinServ",
+          "Infra",
+          "Auto"
+        ]
+      },
+      {
+        "type": "CONFLICT_ESCALATION",
+        "severity": "CRITICAL",
+        "impact": -0.3,
+        "affected_sectors": [
+          "Energy",
+          "Defence",
+          "Travel"
+        ]
+      },
+      {
+        "type": "FII_EXODUS",
+        "severity": "HIGH",
+        "impact": -0.2,
+        "affected_sectors": [
+          "Banking",
+          "FinServ",
+          "IT"
+        ]
+      },
+      {
+        "type": "TRADE_WAR",
+        "severity": "HIGH",
+        "impact": -0.15,
+        "affected_sectors": [
+          "IT",
+          "Metals",
+          "Chemicals",
+          "Auto"
+        ]
+      }
+    ]
+  },
+  "buys": [],
+  "sells": [
+    "TECHM",
+    "TCS",
+    "WIPRO",
+    "SBIN",
+    "TITAN",
+    "ONGC",
+    "BHARTIARTL",
+    "HDFCBANK",
+    "AXISBANK"
+  ],
+  "blocked": [
+    {
+      "symbol": "APOLLOHOSP",
+      "reason": "risk_mult<0.30"
+    },
+    {
+      "symbol": "ADANIENT",
+      "reason": "risk_mult<0.30"
+    },
+    {
+      "symbol": "JSWSTEEL",
+      "reason": "risk_mult<0.30"
+    },
+    {
+      "symbol": "CIPLA",
+      "reason": "risk_mult<0.30"
+    }
+  ],
+  "total_scanned": 34
+}

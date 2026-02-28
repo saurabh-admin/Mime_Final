@@ -1,0 +1,58 @@
+{
+  "date": "20260226",
+  "nifty": 25496.55078125,
+  "vix": 13.0625,
+  "regime": "\ud83d\udfe2 OVERSOLD",
+  "buys": [
+    {
+      "symbol": "CIPLA",
+      "price": 1358.0999755859375,
+      "signal": "STRONG BUY",
+      "sl": 1320.5024719238281,
+      "target1": 1408.22998046875
+    },
+    {
+      "symbol": "APOLLOHOSP",
+      "price": 7775.0,
+      "signal": "BUY",
+      "sl": 7571.261544180749,
+      "target1": 8046.651274425667
+    },
+    {
+      "symbol": "SUNPHARMA",
+      "price": 1785.699951171875,
+      "signal": "BUY",
+      "sl": 1745.832345998594,
+      "target1": 1838.856758069583
+    },
+    {
+      "symbol": "NTPC",
+      "price": 381.8999938964844,
+      "signal": "BUY",
+      "sl": 370.31925878778856,
+      "target1": 397.3409740414121
+    },
+    {
+      "symbol": "MARUTI",
+      "price": 15213.0,
+      "signal": "BUY",
+      "sl": 14742.75,
+      "target1": 15840.0
+    },
+    {
+      "symbol": "JSWSTEEL",
+      "price": 1280.5999755859375,
+      "signal": "BUY",
+      "sl": 1243.0849517822267,
+      "target1": 1330.6200073242187
+    }
+  ],
+  "sells": [
+    "INFY",
+    "HCLTECH",
+    "TCS",
+    "HDFCBANK",
+    "COALINDIA"
+  ],
+  "total_scanned": 34
+}
