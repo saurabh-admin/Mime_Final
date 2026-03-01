@@ -2,7 +2,7 @@
 """
 daily_signals_v2.py — FULL MIME V8 Pipeline
 
-Integrates ALL 12 gates from AetherNEXUS v4.1:
+Integrates ALL 13 gates from AetherNEXUS v4.2:
   Gate 1-2:  Trained Neural Net Ensemble (3 A2C models)
   Gate 3:    Regime Detection (HMM or statistical fallback)
   Gate 4:    GARCH Volatility Forecasting + VRP
@@ -11,7 +11,9 @@ Integrates ALL 12 gates from AetherNEXUS v4.1:
   Gate 9:    Kelly Criterion Position Sizing
   Gate 10:   MacroGuard v3.5 (6 global risk gates)
   Gate 11:   ADWIN Drift Detection
-  Gate 12:   News Intelligence Engine (policy/trade/conflict/sentiment)
+  Gate 12:   News Intelligence (global events + sector sentiment)
+  Gate 13A:  Cross-Asset Attention (dynamic macro multiplier)
+  Gate 13B:  Temporal Fusion Transformer (multi-horizon directional signal)
 
 Models trained on 154 NSE stocks (NIFTY50 + NEXT50 + MIDCAP).
 Signals generated on full 154-stock universe by default.
@@ -21,7 +23,6 @@ Usage:
     python daily_signals_v2.py --nifty50      # NIFTY50 only (34 stocks)
     python daily_signals_v2.py --extended     # NIFTY50 + NEXT50 (90 stocks)
     python daily_signals_v2.py --options      # NIFTY + BANKNIFTY + equity options
-    python daily_signals_v2.py --news         # News intelligence scan only
     python daily_signals_v2.py --quick        # Signals only, less detail
 """
 
@@ -50,12 +51,22 @@ try:
 except ImportError:
     HAS_HMM = False
 
-# Gate 12: News Intelligence Engine
+# Optional: Gate 12 — News Intelligence
 try:
     from news_intelligence import NewsIntelligenceEngine, integrate_with_macroguard
-    HAS_NEWS_INTEL = True
+    HAS_GATE12 = True
 except ImportError:
-    HAS_NEWS_INTEL = False
+    HAS_GATE12 = False
+
+# Optional: Gate 13 — TFT + Cross-Asset Attention
+try:
+    from gate13_tft_attention import (
+        Gate13Engine, prepare_global_asset_features, prepare_known_future_inputs,
+        GLOBAL_ASSETS, SECTOR_TO_IDX, N_FEATURES_PER_DAY,
+    )
+    HAS_GATE13 = True
+except ImportError:
+    HAS_GATE13 = False
 
 # ============================================================
 # CONFIGURATION
@@ -988,6 +999,80 @@ def compute_atr(df, period=20):
 
 
 # ============================================================
+# GATE 13: TFT FEATURE HISTORY BUILDER
+# ============================================================
+
+def build_tft_feature_history(df, nifty_df=None, vix_df=None, seq_len=60):
+    """
+    Build 60-day × 50-dim feature history for TFT input.
+    Each row = 10 base features × 5 lookback days = 50 dims.
+    Returns (seq_len, 50) numpy array or None if insufficient data.
+    """
+    close = df['Close'].values.astype(float)
+    volume = df['Volume'].values.astype(float)
+    high = df['High'].values.astype(float)
+
+    if len(close) < seq_len + 65:
+        return None
+
+    nc = nifty_df['Close'].values.astype(float) if nifty_df is not None else None
+    vc = vix_df['Close'].values.astype(float) if vix_df is not None else None
+
+    history = []
+    for t_offset in range(seq_len):
+        idx = len(close) - seq_len + t_offset
+        if idx < 65:
+            history.append(np.zeros(50))
+            continue
+
+        # 10 base features
+        base = np.zeros(10)
+        base[0] = close[idx] / close[idx-20] - 1  # momentum_20d
+        sma50 = np.mean(close[idx-50:idx]); std50 = np.std(close[idx-50:idx])
+        base[1] = (close[idx] - sma50) / (std50 + 1e-8)  # mean_rev_z
+        rets = np.diff(close[idx-60:idx+1]) / close[idx-60:idx]
+        base[2] = np.std(rets[-20:]) / (np.std(rets) + 1e-8)  # vol_regime
+        base[3] = volume[idx] / (np.mean(volume[idx-20:idx]) + 1e-8)  # volume_confirm
+        base[4] = 0.5  # hurst placeholder (expensive to compute 60x)
+        if nc is not None and len(nc) > 21:
+            ni = min(idx, len(nc) - 1)
+            if ni >= 20:
+                base[5] = (close[idx]/close[idx-20]-1) - (nc[ni]/nc[ni-20]-1)
+        if vc is not None and len(vc) > 60:
+            vi = min(idx, len(vc) - 1)
+            if vi >= 60:
+                base[6] = (vc[vi] - np.mean(vc[vi-60:vi])) / (np.std(vc[vi-60:vi]) + 1e-8)
+        base[7] = (idx % 5) / 4.0  # calendar proxy
+        hw = np.max(high[max(0, idx-252):idx+1])
+        base[8] = (close[idx] - hw) / (hw + 1e-8)  # dist_52w_high
+        base[9] = base[5]  # sector_rel as proxy
+
+        # Build 5-day lookback stack (same as compute_all_features)
+        temporal = [base]
+        for lag in range(1, 5):
+            li = idx - lag
+            if li < 60:
+                temporal.append(np.zeros(10))
+                continue
+            lf = np.zeros(10)
+            lf[0] = close[li] / close[li-20] - 1
+            sm = np.mean(close[li-50:li]); ss = np.std(close[li-50:li])
+            lf[1] = (close[li] - sm) / (ss + 1e-8)
+            lr = np.diff(close[li-60:li+1]) / close[li-60:li]
+            lf[2] = np.std(lr[-20:]) / (np.std(lr) + 1e-8)
+            lf[3] = volume[li] / (np.mean(volume[li-20:li]) + 1e-8)
+            lf[4] = 0.5
+            lf[7] = (li % 5) / 4.0
+            hw_l = np.max(high[max(0, li-252):li+1])
+            lf[8] = (close[li] - hw_l) / (hw_l + 1e-8)
+            temporal.append(lf)
+
+        history.append(np.clip(np.concatenate(temporal), -5, 5))
+
+    return np.array(history)  # (seq_len, 50)
+
+
+# ============================================================
 # MAIN PIPELINE
 # ============================================================
 
@@ -1290,7 +1375,7 @@ def run_options_analysis(nifty_df, vix_df, garch_result, regime_result, cross_da
     intraday_move = spot - prev_close
     intraday_move_pct = (intraday_move / prev_close) * 100
 
-    rl = round(spot / strike_step) * strike_step  # Round to nearest strike step
+    rl = round(spot / strike_step) * strike_step  # Round to nearest strike_step
 
     # Use live VIX if available, else stale
     vc = vix_df['Close'].values.astype(float) if vix_df is not None else None
@@ -1774,28 +1859,6 @@ def main():
     nifty50_only = '--nifty50' in sys.argv
     extended = '--extended' in sys.argv
     options_only = '--options' in sys.argv
-    news_only = '--news' in sys.argv
-
-    # --- News-Only Mode ---
-    if news_only:
-        if HAS_NEWS_INTEL:
-            engine = NewsIntelligenceEngine()
-            report = engine.run(verbose=True)
-            os.makedirs('daily_output', exist_ok=True)
-            ds = datetime.now().strftime('%Y%m%d_%H%M')
-            with open(f'daily_output/news_intel_{ds}.json', 'w') as f:
-                json.dump({
-                    'timestamp': report['timestamp'],
-                    'articles_scanned': report['articles_scanned'],
-                    'global_risk_score': report['global_risk_score'],
-                    'global_events_unique': report['global_events_unique'],
-                    'sector_multipliers': report['sector_multipliers'],
-                    'alerts': report['alerts'],
-                }, f, indent=2)
-            print(f"\n💾 Report saved: daily_output/news_intel_{ds}.json")
-        else:
-            print("❌ news_intelligence.py not found. Place it in the same directory.")
-        return
 
     if nifty50_only:
         scan_universe = NIFTY50
@@ -1812,11 +1875,11 @@ def main():
     if options_only:
         print(f"  MIME V8 — FULL OPTIONS ANALYSIS FOR {tomorrow}")
         print(f"  NIFTY + BANKNIFTY Index Options + Equity Stock Options")
-        print(f"  GARCH + VRP + Regime + BSM Greeks + 12-Gate Pipeline")
+        print(f"  GARCH + VRP + Regime + BSM Greeks + 13-Gate Pipeline")
         print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M IST')}")
     else:
         print(f"  MIME V8 FULL PIPELINE — DAILY SIGNALS FOR {tomorrow}")
-        print(f"  12-Gate AetherNEXUS v4.1 + MacroGuard v3.5 + NewsIntel")
+        print(f"  13-Gate AetherNEXUS v4.2 + MacroGuard v3.5 + TFT/Attention")
         print(f"  Scanning: {len(scan_universe)} stocks ({scan_label})")
         print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M IST')}")
     print("=" * 78)
@@ -1905,6 +1968,25 @@ def main():
     vix_df = cross_data.get('^INDIAVIX')
     mg = MacroGuard(cross_data)
 
+    # --- Gate 13: TFT + Cross-Asset Attention ---
+    gate13 = None
+    gate13_global = None
+    gate13_regime = None
+    if HAS_GATE13:
+        try:
+            gate13 = Gate13Engine(model_dir='models/gate13')
+            gate13_global, gate13_regime = prepare_global_asset_features(lookback_days=300)
+            if len(gate13_global) > 0:
+                print(f"  🧠 Gate 13 loaded — TFT + Cross-Asset Attention ({gate13_global.shape[0]} days)")
+            else:
+                print(f"  ⚠️ Gate 13: Global features empty — attention disabled")
+                gate13 = None
+        except Exception as e:
+            print(f"  ⚠️ Gate 13 init failed: {e} — running without")
+            gate13 = None
+    else:
+        print(f"  ℹ️ Gate 13 not available (gate13_tft_attention.py not found)")
+
     # --- Gate 3: Market Regime ---
     print("\n" + "=" * 78)
     print("📊 GATE 3: REGIME DETECTION")
@@ -1920,6 +2002,7 @@ def main():
         print(f"  Confidence: {regime_result['confidence']:.2f}")
         print(f"  Method:     {regime_result['method']}")
         regime_risk = regime_result['risk_mult']
+        drift.update('regime_stability', regime_result['confidence'])
     else:
         regime_result = {'regime': 'UNKNOWN', 'risk_mult': 0.5}
         regime_risk = 0.5
@@ -1967,38 +2050,6 @@ def main():
         icon = "🟢" if m >= 0.95 else "🟡" if m >= 0.80 else "🟠" if m >= 0.65 else "🔴"
         print(f"  {sector:15s} {m:5.2f}  {icon} {d}")
 
-    # --- Gate 12: News Intelligence ---
-    news_report = None
-    news_sector_mults = {}
-    if HAS_NEWS_INTEL:
-        try:
-            news_engine = NewsIntelligenceEngine()
-            news_report = news_engine.run(verbose=True)
-            news_sector_mults = news_report.get('sector_multipliers', {})
-            global_news_risk = news_report.get('global_risk_score', 0)
-
-            # Apply global news risk to regime_risk
-            if global_news_risk < -0.3:
-                news_global_mult = 0.60
-                print(f"\n  🔴 GLOBAL NEWS: SEVERE RISK-OFF ({global_news_risk:+.3f}) → 0.60x on all positions")
-            elif global_news_risk < -0.15:
-                news_global_mult = 0.80
-                print(f"\n  🟠 GLOBAL NEWS: ELEVATED RISK ({global_news_risk:+.3f}) → 0.80x on all positions")
-            elif global_news_risk < -0.05:
-                news_global_mult = 0.90
-                print(f"\n  🟡 GLOBAL NEWS: MILD CAUTION ({global_news_risk:+.3f}) → 0.90x on all positions")
-            else:
-                news_global_mult = 1.00
-                print(f"\n  ⚪ GLOBAL NEWS: NEUTRAL ({global_news_risk:+.3f}) → no adjustment")
-
-            regime_risk *= news_global_mult
-        except Exception as e:
-            print(f"\n  ⚠️ News Intelligence failed: {e}")
-            news_global_mult = 1.0
-    else:
-        print("\n  ℹ️  Gate 12 (News Intelligence) not available — install news_intelligence.py")
-        news_global_mult = 1.0
-
     # --- Market Summary ---
     print("\n" + "=" * 78)
     print("📊 MARKET SUMMARY")
@@ -2034,17 +2085,40 @@ def main():
     else:
         tail_result = {'risk_level': 'UNKNOWN'}
 
+    # --- Gate 12: News Intelligence ---
+    news_report = None
+    news_sector_mults = {s: 1.0 for s in SECTORS}
+    if HAS_GATE12:
+        try:
+            print("\n" + "=" * 78)
+            news_engine = NewsIntelligenceEngine()
+            news_report = news_engine.run(verbose=True)
+            if news_report:
+                news_sector_mults = news_report.get('sector_multipliers', news_sector_mults)
+                global_risk = news_report.get('global_risk_score', 0)
+                # Global news risk affects regime_risk
+                if global_risk < -0.3:
+                    regime_risk *= 0.70
+                    print(f"  ⚠️ SEVERE news risk ({global_risk:+.3f}) — reducing all sizing by 30%")
+                elif global_risk < -0.15:
+                    regime_risk *= 0.85
+                    print(f"  ⚠️ Elevated news risk ({global_risk:+.3f}) — reducing all sizing by 15%")
+        except Exception as e:
+            print(f"  ⚠️ Gate 12 failed ({e}) — using neutral news multipliers")
+    else:
+        print("\n  ⬜ Gate 12 (News Intelligence): not available — install news_intelligence.py")
+
     # --- Options Only Mode ---
     if options_only:
-        # ═══════════════════════════════════════════════════════
+        # ═══════════════════════════════════════════════════════════
         # PART 1: NIFTY INDEX OPTIONS
-        # ═══════════════════════════════════════════════════════
+        # ═══════════════════════════════════════════════════════════
         run_options_analysis(nifty_df, vix_df, garch_result, regime_result, cross_data,
                             index_name='NIFTY', index_ticker='^NSEI', lot_size=75, strike_step=100)
 
-        # ═══════════════════════════════════════════════════════
+        # ═══════════════════════════════════════════════════════════
         # PART 2: BANKNIFTY INDEX OPTIONS
-        # ═══════════════════════════════════════════════════════
+        # ═══════════════════════════════════════════════════════════
         banknifty_df = cross_data.get('^NSEBANK')
         if banknifty_df is not None and len(banknifty_df) > 100:
             print("\n\n")
@@ -2068,9 +2142,9 @@ def main():
         else:
             print("\n  ⚠️ BANKNIFTY data unavailable — skipping index options")
 
-        # ═══════════════════════════════════════════════════════
+        # ═══════════════════════════════════════════════════════════
         # PART 3: EQUITY STOCK OPTIONS (F&O eligible NIFTY50)
-        # ═══════════════════════════════════════════════════════
+        # ═══════════════════════════════════════════════════════════
         print("\n\n" + "=" * 78)
         print("🏛️  EQUITY STOCK OPTIONS SCAN")
         print(f"   F&O-eligible stocks from NIFTY50 universe")
@@ -2090,7 +2164,7 @@ def main():
                 pass
         print(f"  ✅ {len(eq_stock_data)} F&O stocks loaded")
 
-        # Run 12-gate signal pipeline on each stock
+        # Run signal pipeline on each stock
         print(f"\n  🧠 Running signal pipeline on {len(eq_stock_data)} stocks...")
         eq_results = []
         for sym, df in eq_stock_data.items():
@@ -2110,33 +2184,14 @@ def main():
                     conf = nn_result['confidence']
                 else:
                     mom = features.get('momentum_20d', 0)
-                    mom5 = features.get('momentum_5d', 0)
-                    rsi = features.get('rsi_14', 50)
-                    macd_h = features.get('macd_hist', 0)
-                    z = features.get('mean_rev_z', 0)
-                    boll = features.get('bollinger_pos', 0.5)
-                    score = 0
-                    # Momentum
-                    if mom > 0.02: score += 1
-                    elif mom < -0.02: score -= 1
-                    if mom5 > 0.01: score += 1
-                    elif mom5 < -0.01: score -= 1
-                    # RSI
-                    if rsi < 30: score += 1
-                    elif rsi > 70: score -= 1
-                    # MACD
-                    if macd_h > 0: score += 1
-                    elif macd_h < 0: score -= 1
-                    # Mean Reversion Z
-                    if z < -1.5: score += 1
-                    elif z > 1.5: score -= 1
-                    # Bollinger
-                    if boll < 0.1: score += 1
-                    elif boll > 0.9: score -= 1
-
-                    if score >= 3: signal, conf = 'STRONG_BUY', 'HIGH'
+                    rsi = features.get('rsi', 50)
+                    trend_str = features.get('trend_strength', 0)
+                    score = (1 if mom > 0.02 else -1 if mom < -0.02 else 0) + \
+                            (1 if rsi < 35 else -1 if rsi > 65 else 0) + \
+                            (1 if trend_str > 0.5 else -1 if trend_str < -0.5 else 0)
+                    if score >= 2: signal, conf = 'STRONG_BUY', 'HIGH'
                     elif score >= 1: signal, conf = 'BUY', 'MEDIUM'
-                    elif score <= -3: signal, conf = 'STRONG_SELL', 'HIGH'
+                    elif score <= -2: signal, conf = 'STRONG_SELL', 'HIGH'
                     elif score <= -1: signal, conf = 'SELL', 'MEDIUM'
                     else: signal, conf = 'HOLD', 'LOW'
 
@@ -2148,33 +2203,26 @@ def main():
                 stock_returns = np.diff(np.log(c))
                 stock_tail = tail_risk.compute(stock_returns)
 
+                # Gate 9: Kelly
+                kelly_result = kelly.compute(
+                    win_rate=bt_wr, avg_win=bt_avg_win, avg_loss=bt_avg_loss,
+                    account_size=ACCOUNT_SIZE, price=c[-1]
+                )
+
                 # Gate 10: MacroGuard
                 clean = sym.replace('.NS', '')
                 sector = STOCK_SECTOR.get(clean, 'OTHER')
-                macro_mult, macro_gates = mg.get_multiplier(sym)
+                macro_mult, _ = mg.get_multiplier(sym)
 
-                # Gate 12: News Intelligence (sector-specific)
-                eq_news_mult = news_sector_mults.get(sector, 1.0) if news_sector_mults else 1.0
+                # Gate 12: News per-sector
+                eq_news_mult = news_sector_mults.get(sector, 1.0)
 
-                # Gate 9: Kelly (includes all risk gates — computed after Gate 10 & 12)
-                kelly_result = kelly.compute(
-                    win_rate=bt_wr, avg_win_pct=bt_avg_win, avg_loss_pct=bt_avg_loss,
-                    confidence=1.0, regime_mult=min(regime_risk, stock_regime['risk_mult'], macro_mult, eq_news_mult)
-                )
-
-                # Combined mult (includes all gates — same formula as main scan)
-                tail_mult = 0.5 if stock_tail['risk_level'] == 'CRITICAL' else 1.0
-                combined = max(0.10, macro_mult * regime_risk * eq_news_mult * tail_mult)
-
-                # Apply gates — block signals if risk is too high (same rules as main scan)
-                original_signal = signal
-                block_reason = ''
-                if combined < 0.30 and 'BUY' in signal:
-                    signal = 'HOLD'; conf = 'LOW'; block_reason = f'risk_mult={combined:.2f}<0.30'
-                elif combined < 0.55 and signal == 'STRONG_BUY':
-                    signal = 'BUY'; conf = 'MEDIUM'; block_reason = f'downgraded(risk={combined:.2f})'
-                elif stock_tail['risk_level'] == 'CRITICAL' and 'BUY' in signal:
-                    signal = 'HOLD'; conf = 'LOW'; block_reason = 'CRITICAL_tail'
+                # Combined mult — all gates
+                combined = min(regime_risk, stock_regime['risk_mult'], macro_mult) * eq_news_mult
+                if stock_tail['risk_level'] == 'CRITICAL':
+                    combined *= 0.5
+                elif stock_tail['risk_level'] == 'ELEVATED':
+                    combined *= 0.75
 
                 eq_results.append({
                     'symbol': sym,
@@ -2182,7 +2230,6 @@ def main():
                     'price': float(c[-1]),
                     'chg': chg,
                     'signal': signal,
-                    'original_signal': original_signal,
                     'confidence': conf,
                     'atr': atr,
                     'features': features,
@@ -2190,33 +2237,20 @@ def main():
                     'tail': stock_tail,
                     'kelly': kelly_result,
                     'macro_mult': macro_mult,
-                    'news_mult': eq_news_mult,
-                    'news_sector': sector,
                     'combined_mult': combined,
-                    'blocked': signal != original_signal,
-                    'block_reason': block_reason,
                 })
             except Exception as e:
-                print(f"  ⚠️ {sym}: {e}")
+                pass
 
         # Split by signal
         eq_buys = [r for r in eq_results if 'BUY' in r['signal']]
         eq_sells = [r for r in eq_results if 'SELL' in r['signal']]
         eq_holds = [r for r in eq_results if r['signal'] == 'HOLD']
-        eq_blocked = [r for r in eq_results if r.get('blocked', False)]
 
         eq_buys.sort(key=lambda x: 0 if x['confidence'] == 'HIGH' else (1 if x['confidence'] == 'MEDIUM' else 2))
         eq_sells.sort(key=lambda x: 0 if x['confidence'] == 'HIGH' else (1 if x['confidence'] == 'MEDIUM' else 2))
 
-        # Report blocked signals
-        if eq_blocked:
-            print(f"\n  ⛔ {len(eq_blocked)} SIGNALS BLOCKED BY RISK GATES:")
-            for r in eq_blocked:
-                print(f"     {r['clean']:12s}  {r['original_signal']:>12s} → {r['signal']}  "
-                      f"(combined={r['combined_mult']:.2f}, {r['block_reason']})")
-            print(f"  ─{'─'*70}")
-
-        vix_now = vix_val_final if 'vix_val_final' in dir() and vix_val_final > 0 else 14.0
+        vix_now = 14.0
         if vix_df is not None:
             vix_now = float(vix_df['Close'].values.astype(float)[-1])
 
@@ -2235,14 +2269,10 @@ def main():
                 )
                 if opts:
                     print(f"\n  📌 {r['clean']:12s}  ₹{r['price']:>9,.2f}  {r['signal']} ({r['confidence']})")
-                    print(f"     RSI: {r['features'].get('rsi_14', 0):.0f}  "
+                    print(f"     RSI: {r['features'].get('rsi', 0):.0f}  "
                           f"Mom20d: {r['features'].get('momentum_20d', 0):+.2%}  "
-                          f"Mom5d: {r['features'].get('momentum_5d', 0):+.2%}  "
-                          f"Z: {r['features'].get('mean_rev_z', 0):+.2f}  "
-                          f"Regime: {r['regime']['regime']}")
-                    print(f"     Macro: {r['macro_mult']:.2f}  "
-                          f"News({r.get('news_sector','?')}): {r.get('news_mult', 1.0):.2f}  "
-                          f"Combined: {r['combined_mult']:.2f}")
+                          f"Regime: {r['regime']['regime']}  "
+                          f"Risk Mult: {r['combined_mult']:.2f}")
                     print(f"     Kelly: ₹{r['kelly']['amount']:,.0f} ({r['kelly']['pct']:.1f}%)  "
                           f"Lot Size: {lot_sz}")
                     for si, so in enumerate(opts, 1):
@@ -2276,9 +2306,8 @@ def main():
                 )
                 if opts:
                     print(f"\n  📌 {r['clean']:12s}  ₹{r['price']:>9,.2f}  {r['signal']} ({r['confidence']})")
-                    print(f"     RSI: {r['features'].get('rsi_14', 0):.0f}  "
+                    print(f"     RSI: {r['features'].get('rsi', 0):.0f}  "
                           f"Mom20d: {r['features'].get('momentum_20d', 0):+.2%}  "
-                          f"Z: {r['features'].get('mean_rev_z', 0):+.2f}  "
                           f"Regime: {r['regime']['regime']}")
                     for si, so in enumerate(opts[:2], 1):  # Top 2 strategies
                         print(f"     [{si}] {so['type']}: {so['legs']}")
@@ -2286,13 +2315,13 @@ def main():
                         if 'net_debit' in so:
                             print(f"         Debit: ₹{so['net_debit']:.2f}  |  Lot: ₹{so.get('lot_cost', 0):,.0f}  |  R:R = 1:{so.get('risk_reward', 0):.1f}")
 
-        # === HOLD Signal — Neutral Options ===
+        # === HOLD Signal — Neutral ===
         eq_neutral = [r for r in eq_holds if FNO_LOT_SIZE.get(r['symbol'])]
         if eq_neutral:
             print(f"\n  ⚪ NEUTRAL STOCKS ({len(eq_neutral)} HOLDs) — no directional options recommended")
             for r in eq_neutral[:5]:
                 print(f"     {r['clean']:12s}  ₹{r['price']:>9,.2f}  HOLD  "
-                      f"RSI: {r['features'].get('rsi_14', 0):.0f}  "
+                      f"RSI: {r['features'].get('rsi', 0):.0f}  "
                       f"Regime: {r['regime']['regime']}")
 
         # Summary
@@ -2303,24 +2332,14 @@ def main():
         bnf_status = "✅" if banknifty_df is not None and len(banknifty_df) > 100 else "❌"
         print(f"  BANKNIFTY Options:{bnf_status}")
         print(f"  Equity Options:   {len(eq_buys)} BUY / {len(eq_sells)} SELL / {len(eq_holds)} HOLD")
-        if eq_blocked:
-            print(f"  ⛔ Blocked:       {len(eq_blocked)} signals blocked by risk gates")
         print(f"  Regime: {regime_result['regime']}  |  Tail: {tail_result['risk_level']}")
-        if news_report:
-            nr_events = news_report.get('global_events_unique', [])
-            print(f"  News:   {news_report['articles_scanned']} articles  |  "
-                  f"Global Risk: {news_report['global_risk_score']:+.3f}  |  "
-                  f"Events: {', '.join(nr_events[:4]) if nr_events else 'none'}")
-            for a in news_report.get('alerts', []):
-                icon = "🔴" if a['severity'] == 'CRITICAL' else "🟠"
-                print(f"  {icon} {a['type']} → {', '.join(a['affected_sectors'])}")
         print(f"  Account: ₹{ACCOUNT_SIZE:,.0f}")
         print("=" * 78)
         return
 
     # --- Scan Stocks (Gates 1-2, 5-7, 9, 11) ---
     print("\n" + "=" * 78)
-    print("🧠 FULL 12-GATE STOCK SCAN")
+    print("🧠 FULL 13-GATE STOCK SCAN")
     print("=" * 78)
 
     results = []
@@ -2348,11 +2367,6 @@ def main():
             # Gate 10: MacroGuard
             macro_mult, macro_gates = mg.get_multiplier(sym)
 
-            # Gate 12: News Intelligence (sector-specific)
-            clean_sym = sym.replace('.NS', '')
-            stock_sector = STOCK_SECTOR.get(clean_sym, 'Consumer')
-            news_mult = news_sector_mults.get(stock_sector, 1.0) if news_sector_mults else 1.0
-
             # Gate 3: Per-stock regime (using stock's own prices)
             stock_regime = regime_det.detect(c)
             stock_regime_mult = stock_regime['risk_mult']
@@ -2364,22 +2378,106 @@ def main():
             stock_returns = np.diff(np.log(c))
             stock_tail = tail_risk.compute(stock_returns)
 
-            # Gate 9: Kelly Sizing (includes news in regime_mult)
+            # Gate 9: Kelly Sizing
             kelly_result = kelly.compute(
                 win_rate=bt_wr,
                 avg_win_pct=bt_avg_win,
                 avg_loss_pct=bt_avg_loss,
                 confidence=avg_nn_conf,
-                regime_mult=min(regime_risk, stock_regime_mult, macro_mult, news_mult),
+                regime_mult=min(regime_risk, stock_regime_mult, macro_mult),
             )
 
             # Gate 11: Feed drift monitor
             if nn_result:
                 drift.update('model_accuracy', avg_nn_conf)
 
-            # Combined risk multiplier (now includes Gate 12 news)
-            tail_mult = 0.5 if stock_tail['risk_level'] == 'CRITICAL' else 1.0
-            combined_mult = max(0.10, macro_mult * regime_risk * news_mult * tail_mult)
+            # Gate 13A: Cross-Asset Attention — dynamic macro multiplier
+            attn_result = None
+            attn_mult = 1.0
+            g13_sector = 'BANKING'  # default
+            if gate13 is not None and gate13_global is not None and len(gate13_global) > 0:
+                try:
+                    # Map daily_signals sector name to gate13 sector name
+                    ds_sector = STOCK_SECTOR.get(sym.replace('.NS', ''), 'Consumer')
+                    g13_sector_map = {
+                        'Banking': 'BANKING', 'IT': 'IT', 'Energy': 'ENERGY',
+                        'Metals': 'METALS', 'Auto': 'AUTO', 'Pharma': 'PHARMA',
+                        'FMCG': 'FMCG', 'FinServ': 'NBFC', 'Infra': 'INFRA',
+                        'Consumer': 'CONSUMER', 'Telecom': 'TELECOM',
+                        'Chemicals': 'ENERGY', 'Defence': 'INFRA', 'Travel': 'CONSUMER',
+                    }
+                    g13_sector = g13_sector_map.get(ds_sector, 'BANKING')
+                    attn_result = gate13.attention_macro_mult(
+                        symbol=sym,
+                        global_data=gate13_global[-1],
+                        regime_data=gate13_regime[-1],
+                        sector=g13_sector,
+                    )
+                    attn_mult = attn_result['multiplier']
+                except Exception:
+                    attn_mult = 1.0
+
+            # Gate 13B: TFT directional signal
+            tft_result = None
+            if gate13 is not None:
+                try:
+                    feat_hist = build_tft_feature_history(df, nifty_df, vix_df, seq_len=60)
+                    if feat_hist is not None:
+                        now = datetime.now()
+                        known_future = np.array([
+                            [now.weekday() / 4.0, np.sin(2 * np.pi * now.month / 12),
+                             max(0, 25 - now.day) / 30.0,
+                             f.get('vix_regime', 0.0),
+                             1.0 if now.month in (1, 2, 3) else 0.0]
+                            for _ in range(3)
+                        ])
+                        tft_result = gate13.tft_predict(
+                            symbol=sym,
+                            features_history=feat_hist,
+                            known_future=known_future,
+                            sector=g13_sector,
+                        )
+                except Exception:
+                    tft_result = None
+
+            # Combined risk multiplier — ALL 13 GATES
+            # Gate 13A combines with MacroGuard — takes the MORE CONSERVATIVE of the two
+            if attn_result:
+                effective_macro = min(macro_mult, attn_mult)  # Never less conservative than MacroGuard
+            else:
+                effective_macro = macro_mult
+
+            # Gate 3 (per-stock): Use most conservative of NIFTY regime and stock regime
+            regime_combined = min(regime_risk, stock_regime_mult)
+
+            # Gate 4: GARCH vol ratio — high forecast vol reduces sizing
+            garch_mult = 1.0
+            if stock_garch:
+                vol_ratio = stock_garch.get('vol_ratio', 1.0)
+                if vol_ratio > 2.5:
+                    garch_mult = 0.60
+                elif vol_ratio > 2.0:
+                    garch_mult = 0.75
+                elif vol_ratio > 1.5:
+                    garch_mult = 0.85
+
+            # Gate 8: Tail risk — graduated (not just binary)
+            tail_mult = 1.0
+            if stock_tail['risk_level'] == 'CRITICAL':
+                tail_mult = 0.50
+            elif stock_tail['risk_level'] == 'ELEVATED':
+                tail_mult = 0.75
+
+            # Gate 11: ADWIN Drift — if model or vol streams drifted, reduce sizing
+            drift_snap = drift.report()
+            drift_mult = drift_snap.get('risk_mult', 1.0)
+
+            # Gate 12: News Intelligence — per-sector multiplier
+            clean_sym = sym.replace('.NS', '')
+            stock_sector = STOCK_SECTOR.get(clean_sym, 'Consumer')
+            news_mult = news_sector_mults.get(stock_sector, 1.0)
+
+            combined_mult = max(0.10, effective_macro * regime_combined * garch_mult * tail_mult * drift_mult * news_mult)
 
             # Apply gates — block signals if risk is too high
             original = signal
@@ -2391,24 +2489,54 @@ def main():
             elif stock_tail['risk_level'] == 'CRITICAL' and 'BUY' in signal:
                 signal = 'HOLD'; conf = 'LOW'; block_reason = 'CRITICAL_tail'
 
+            # Gate 4: GARCH — block if vol explosion
+            if garch_mult <= 0.60 and 'BUY' in signal:
+                signal = 'HOLD'; conf = 'LOW'
+                vr = stock_garch.get('vol_ratio', 0) if stock_garch else 0
+                block_reason = f'GARCH_EXTREME(vol_ratio={vr:.2f}x)'
+
+            # Gate 11: Drift — block if 2+ streams drifted
+            if drift_snap.get('action') == 'BLOCK' and 'BUY' in signal:
+                signal = 'HOLD'; conf = 'LOW'
+                block_reason = f"DRIFT_BLOCK({drift_snap.get('reason', '')})"
+
+            # Gate 12: News — block if severe bearish news for this sector
+            if news_mult < 0.70 and 'BUY' in signal:
+                signal = 'HOLD'; conf = 'LOW'
+                block_reason = f'NEWS_BEARISH({stock_sector},mult={news_mult:.2f})'
+
             # Gate 0: Fundamental block
             fund_info = fund_scores.get(sym, {})
             if sym in fund_blocked and 'BUY' in signal:
                 signal = 'HOLD'; conf = 'LOW'
                 block_reason = f"FUND_BLOCK(score={fund_info.get('score','?')},altman={fund_info.get('altman','?')})"
 
+            # Gate 13B: TFT directional block
+            if tft_result and 'BUY' in signal and tft_result['direction_1d'] < 0.35:
+                signal = 'HOLD'; conf = 'LOW'
+                block_reason = f"TFT_BEARISH(1d={tft_result['direction_1d']:.0%})"
+            elif tft_result and signal in ('SELL', 'STRONG SELL') and tft_result['direction_1d'] > 0.65:
+                signal = 'HOLD'; conf = 'LOW'
+                block_reason = f"TFT_BULLISH(1d={tft_result['direction_1d']:.0%})"
+
             results.append({
                 'symbol': sym.replace('.NS', ''), 'price': c[-1], 'chg': chg,
                 'signal': signal, 'original': original, 'confidence': conf,
                 'votes': votes, 'features': features, 'atr': atr,
                 'macro_mult': macro_mult, 'macro_gates': macro_gates,
-                'news_mult': news_mult, 'news_sector': stock_sector,
                 'regime': stock_regime, 'garch': stock_garch, 'tail': stock_tail,
                 'kelly': kelly_result, 'combined_mult': combined_mult,
                 'nn_conf': avg_nn_conf, 'blocked': signal != original,
                 'block_reason': block_reason,
                 'nn_active': nn_result is not None,
                 'fundamental': fund_info,
+                'gate13_attn': attn_result,
+                'gate13_tft': tft_result,
+                'garch_mult': garch_mult,
+                'tail_mult': tail_mult,
+                'drift_mult': drift_mult,
+                'news_mult': news_mult,
+                'stock_sector': stock_sector,
             })
         except Exception as e:
             pass
@@ -2424,16 +2552,15 @@ def main():
     # Signal table
     nn_tag = "🧠" if neural.available else "📏"
     print(f"\n  {nn_tag} Signal Source: {'Neural Net Ensemble' if neural.available else 'Rule-Based Fallback'}")
-    print(f"\n  {'Stock':12s} {'Price':>9s} {'Chg':>7s} {'Signal':>12s} {'Conf':>6s} {'Macro':>5s} {'News':>5s} {'Kelly':>6s}  {'Mom':>5s} {'MR':>5s} {'RA':>5s}")
-    print("  " + "-" * 95)
+    print(f"\n  {'Stock':12s} {'Price':>9s} {'Chg':>7s} {'Signal':>12s} {'Conf':>6s} {'Macro':>5s} {'Kelly':>6s}  {'Mom':>5s} {'MR':>5s} {'RA':>5s}")
+    print("  " + "-" * 85)
     for r in results:
         mf = f"{r['macro_mult']:.2f}" if r['macro_mult'] < 0.95 else " 1.0 "
-        nf = f"{r['news_mult']:.2f}" if r['news_mult'] < 0.95 else " 1.0 "
         kf = f"{r['kelly']['pct']:.1f}%" if r['kelly']['pct'] > 0 else "  0  "
         bk = " ⛔" if r['blocked'] else ""
-        print(f"  {r['symbol']:12s} {r['price']:>9.2f} {r['chg']:>+6.2f}% {r['signal']:>12s} {r['confidence']:>6s} {mf:>5s} {nf:>5s} {kf:>6s}  "
+        print(f"  {r['symbol']:12s} {r['price']:>9.2f} {r['chg']:>+6.2f}% {r['signal']:>12s} {r['confidence']:>6s} {mf:>5s} {kf:>6s}  "
               f"{r['votes'].get('momentum','?'):>5s} {r['votes'].get('mean_rev','?'):>5s} {r['votes'].get('risk_adj','?'):>5s}{bk}")
-    print("  " + "-" * 95)
+    print("  " + "-" * 85)
     print(f"  Total: {len(buys)} BUY  |  {len(results)-len(buys)-len(sells)} HOLD  |  {len(sells)} SELL")
     if blocked:
         fund_blocks = [r for r in blocked if 'FUND_BLOCK' in r.get('block_reason', '')]
@@ -2446,7 +2573,7 @@ def main():
     # --- Detailed BUYs ---
     if buys:
         print("\n" + "=" * 78)
-        print("🟢 TRADE CANDIDATES — ALL 12 GATES PASSED")
+        print("🟢 TRADE CANDIDATES — ALL 13 GATES PASSED")
         print("=" * 78)
         for r in buys:
             f = r['features']; entry = r['price']
@@ -2460,28 +2587,44 @@ def main():
             print(f"     Entry: ₹{entry:,.2f}  |  SL: ₹{sl:,.2f} ({(sl-entry)/entry*100:+.1f}%)  |  T1: ₹{t1:,.2f}  |  R:R = 1:{rr:.1f}")
 
             # Gate results
-            print(f"     ── Gate Results ──")
+            print(f"     ── Gate Results (All 13) ──")
             print(f"     Gate 1-2  Ensemble: {r['signal']} (NN conf={r['nn_conf']:.2f})")
             print(f"     Gate 3    Regime:   {r['regime']['regime']} (mult={r['regime']['risk_mult']:.2f})")
             if r['garch']:
-                print(f"     Gate 4    GARCH:    Forecast={r['garch']['garch_forecast']:.1f}%  Realized={r['garch']['realized_20d']:.1f}%")
-            print(f"     Gate 8    TailRisk: {r['tail']['risk_level']} (CVaR={r['tail']['cvar_95']:.2f}%)")
+                vr = r['garch'].get('vol_ratio', 0)
+                g4_icon = "🟢" if r['garch_mult'] >= 0.95 else "🟡" if r['garch_mult'] >= 0.80 else "🔴"
+                print(f"     Gate 4    GARCH:    {g4_icon} Forecast={r['garch']['garch_forecast']:.1f}%  Realized={r['garch']['realized_20d']:.1f}%  Ratio={vr:.2f}x  mult={r['garch_mult']:.2f}")
+            print(f"     Gate 5-7  Features: Mom={r['features']['momentum_20d']:+.2%}  RSI={r['features']['rsi_14']:.0f}  Hurst={r['features']['hurst']:.3f}  BollPos={r['features']['bollinger_pos']:.2f}")
+            tail_icon = "🟢" if r['tail_mult'] >= 0.95 else "🟡" if r['tail_mult'] >= 0.75 else "🔴"
+            print(f"     Gate 8    TailRisk: {tail_icon} {r['tail']['risk_level']} (CVaR={r['tail']['cvar_95']:.2f}%)  mult={r['tail_mult']:.2f}")
             print(f"     Gate 9    Kelly:    {r['kelly']['signal']} — {r['kelly']['reason']}")
             print(f"     Gate 10   Macro:    {r['macro_mult']:.2f}x")
             for gn, gi in r['macro_gates'].items():
                 if gi['m'] < 0.95:
                     print(f"               ⚠️ {gn}: {gi['m']:.2f}x — {gi['d']}")
-            # Gate 12: News Intelligence
-            if r['news_mult'] < 0.95:
-                ns = news_report['sector_scores'].get(r['news_sector'], {}) if news_report else {}
-                news_sent = ns.get('sentiment', 0)
-                news_sig = ns.get('signal', 'N/A')
-                print(f"     Gate 12   News:     {r['news_mult']:.2f}x — {r['news_sector']} ({news_sig}, sent={news_sent:+.3f})")
-            else:
-                print(f"     Gate 12   News:     1.00x — {r['news_sector']} (clear)")
+            drift_icon = "🟢" if r['drift_mult'] >= 0.95 else "🟡" if r['drift_mult'] >= 0.70 else "🔴"
+            print(f"     Gate 11   Drift:    {drift_icon} mult={r['drift_mult']:.2f}")
+            news_icon = "🟢" if r['news_mult'] >= 0.95 else "🟡" if r['news_mult'] >= 0.80 else "🔴"
+            print(f"     Gate 12   News:     {news_icon} {r.get('stock_sector','?')} mult={r['news_mult']:.2f}")
+            # Gate 13 display
+            if r.get('gate13_attn'):
+                a = r['gate13_attn']
+                used = min(r['macro_mult'], a['multiplier'])
+                winner = "MacroGuard" if r['macro_mult'] <= a['multiplier'] else "Attention"
+                print(f"     Gate 13A  Attn:     {a['multiplier']:.2f}x  Driver: {a['dominant_driver']}  Δ={a['static_vs_dynamic_delta']:.3f}")
+                print(f"               Effective: min(macro={r['macro_mult']:.2f}, attn={a['multiplier']:.2f}) = {used:.2f}x  [{winner} wins]")
+                top3 = sorted(a['proxy_weights'].items(), key=lambda x: x[1], reverse=True)[:3]
+                wt_str = "  ".join(f"{k}={v:.0%}" for k, v in top3)
+                print(f"               Weights:  {wt_str}")
+            if r.get('gate13_tft'):
+                t = r['gate13_tft']
+                dir_icon = "🟢" if t['direction_1d'] > 0.55 else "🔴" if t['direction_1d'] < 0.45 else "⚪"
+                print(f"     Gate 13B  TFT:      {dir_icon} 1d={t['direction_1d']:.0%}  3d={t['direction_3d']:.0%}  5d={t['direction_5d']:.0%}  ({t['confidence']})")
+                print(f"               P50 ret:  1d={t['return_p50_1d']:+.3%}  3d={t['return_p50_3d']:+.3%}  5d={t['return_p50_5d']:+.3%}")
+                print(f"               Top feat: {', '.join(f'{n}({w:.2f})' for n, w in t['top_features'])}")
             print(f"     ── Position ──")
             print(f"     Kelly Size: ₹{r['kelly']['amount']:,.0f} ({r['kelly']['pct']:.1f}% of capital)")
-            print(f"     Combined Risk Mult: {r['combined_mult']:.2f}x")
+            print(f"     Combined Risk Mult: {r['combined_mult']:.2f}x  (macro×regime×garch×tail×drift×news)")
             eff_amount = r['kelly']['amount'] * r['combined_mult']
             print(f"     Effective Size: ₹{eff_amount:,.0f} ({eff_amount/ACCOUNT_SIZE*100:.1f}% of ₹{ACCOUNT_SIZE:,.0f})")
 
@@ -2532,7 +2675,7 @@ def main():
                 print(f"     ── Options: Not F&O eligible (cash-only stock) ──")
 
     else:
-        print(f"\n  ⚠️ NO BUY SIGNALS PASSED ALL 12 GATES — Stay in cash.")
+        print(f"\n  ⚠️ NO BUY SIGNALS PASSED ALL 13 GATES — Stay in cash.")
 
     # --- Gate 11: Drift Report ---
     print("\n" + "=" * 78)
@@ -2590,45 +2733,35 @@ def main():
     elif avg_m < 0.75: print(f"  🟡 CAUTION: Avg risk mult {avg_m:.2f} — reduced sizing")
     else: print(f"  🟢 OK: Avg risk mult {avg_m:.2f}")
     print(f"  Regime: {regime_result['regime']}  |  Tail: {tail_result['risk_level']}  |  Drift: {drift_report['action']}")
-    if news_report:
-        nr_alerts = news_report.get('alerts', [])
-        nr_events = news_report.get('global_events_unique', [])
-        print(f"  News:   {news_report['articles_scanned']} articles  |  Global Risk: {news_report['global_risk_score']:+.3f}  |  "
-              f"Events: {', '.join(nr_events[:4]) if nr_events else 'none'}")
-        if nr_alerts:
-            for a in nr_alerts:
-                icon = "🔴" if a['severity'] == 'CRITICAL' else "🟠"
-                print(f"  {icon} NEWS ALERT: {a['type']} → {', '.join(a['affected_sectors'])}")
     print(f"  Account: ₹{ACCOUNT_SIZE:,.0f}  |  Max per trade: ₹{ACCOUNT_SIZE*0.03:,.0f} (3%)")
 
     # --- Save ---
     os.makedirs('daily_output', exist_ok=True)
     ds = datetime.now().strftime('%Y%m%d')
     out = {
-        'date': ds, 'version': 'V8_FULL_12GATE',
+        'date': ds, 'version': 'V8_FULL_13GATE',
         'nifty': float(spot), 'vix': float(vix_val_final),
         'regime': regime_result, 'tail_risk': tail_result,
         'drift': {k: v for k, v in drift_report.items() if k in ['action', 'risk_mult', 'reason']},
         'macro_avg': float(avg_m),
         'neural_active': neural.available,
-        'news_intelligence': {
-            'global_risk_score': news_report['global_risk_score'] if news_report else None,
-            'articles_scanned': news_report['articles_scanned'] if news_report else 0,
-            'global_events': news_report.get('global_events_unique', []) if news_report else [],
-            'sector_multipliers': news_report.get('sector_multipliers', {}) if news_report else {},
-            'alerts': news_report.get('alerts', []) if news_report else [],
-        },
+        'gate13_active': gate13 is not None,
         'buys': [{
             'symbol': r['symbol'], 'price': r['price'], 'signal': r['signal'],
             'kelly_pct': r['kelly']['pct'], 'kelly_amount': r['kelly']['amount'],
             'combined_mult': r['combined_mult'], 'macro_mult': r['macro_mult'],
-            'news_mult': r.get('news_mult', 1.0), 'news_sector': r.get('news_sector', ''),
             'regime': r['regime']['regime'], 'tail': r['tail']['risk_level'],
             'sl': r['price'] - 1.5 * r['atr'],
             'target1': r['price'] + 2.0 * r['atr'],
             'fundamental_score': r.get('fundamental', {}).get('score'),
             'fundamental_grade': r.get('fundamental', {}).get('grade'),
             'fno_lot': FNO_LOT_SIZE.get(r['symbol']),
+            'gate13_attn_mult': r.get('gate13_attn', {}).get('multiplier') if r.get('gate13_attn') else None,
+            'gate13_attn_driver': r.get('gate13_attn', {}).get('dominant_driver') if r.get('gate13_attn') else None,
+            'gate13_tft_1d': r.get('gate13_tft', {}).get('direction_1d') if r.get('gate13_tft') else None,
+            'gate13_tft_3d': r.get('gate13_tft', {}).get('direction_3d') if r.get('gate13_tft') else None,
+            'gate13_tft_5d': r.get('gate13_tft', {}).get('direction_5d') if r.get('gate13_tft') else None,
+            'gate13_tft_confidence': r.get('gate13_tft', {}).get('confidence') if r.get('gate13_tft') else None,
             'options': stock_options_recommendation(
                 symbol=r['symbol'], price=r['price'], signal=r['signal'],
                 atr=r['atr'], confidence=r['confidence'],
