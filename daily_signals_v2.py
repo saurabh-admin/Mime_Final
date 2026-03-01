@@ -58,6 +58,13 @@ try:
 except ImportError:
     HAS_GATE12 = False
 
+# Optional: Unusual Activity Scanner
+try:
+    from unusual_activity_scanner import UnusualActivityScanner, get_stock_activity_score
+    HAS_ACTIVITY_SCANNER = True
+except ImportError:
+    HAS_ACTIVITY_SCANNER = False
+
 # Optional: Gate 13 — TFT + Cross-Asset Attention
 try:
     from gate13_tft_attention import (
@@ -2108,6 +2115,22 @@ def main():
     else:
         print("\n  ⬜ Gate 12 (News Intelligence): not available — install news_intelligence.py")
 
+    # --- Unusual Activity Scanner ---
+    activity_report = None
+    if HAS_ACTIVITY_SCANNER:
+        try:
+            print("\n" + "=" * 78)
+            activity_scanner = UnusualActivityScanner()
+            activity_report = activity_scanner.scan_all(
+                symbols=list(stock_data.keys()),
+                stock_data=stock_data,
+                verbose=True,
+            )
+        except Exception as e:
+            print(f"  ⚠️ Activity Scanner failed ({e}) — continuing without")
+    else:
+        print("\n  ⬜ Activity Scanner: not available — install unusual_activity_scanner.py")
+
     # --- Options Only Mode ---
     if options_only:
         # ═══════════════════════════════════════════════════════════
@@ -2477,7 +2500,15 @@ def main():
             stock_sector = STOCK_SECTOR.get(clean_sym, 'Consumer')
             news_mult = news_sector_mults.get(stock_sector, 1.0)
 
-            combined_mult = max(0.10, effective_macro * regime_combined * garch_mult * tail_mult * drift_mult * news_mult)
+            # Unusual Activity Scanner — institutional footprint adjustment
+            activity_score = 0
+            activity_signal = 'NOT_SCANNED'
+            activity_adj = 1.0
+            if activity_report:
+                activity_score, activity_signal, activity_adj = get_stock_activity_score(
+                    activity_report, sym)
+
+            combined_mult = max(0.10, effective_macro * regime_combined * garch_mult * tail_mult * drift_mult * news_mult * activity_adj)
 
             # Apply gates — block signals if risk is too high
             original = signal
@@ -2504,6 +2535,11 @@ def main():
             if news_mult < 0.70 and 'BUY' in signal:
                 signal = 'HOLD'; conf = 'LOW'
                 block_reason = f'NEWS_BEARISH({stock_sector},mult={news_mult:.2f})'
+
+            # Activity Scanner: Distribution = institutions selling, don't buy
+            if activity_signal == 'DISTRIBUTION' and 'BUY' in signal:
+                signal = 'HOLD'; conf = 'LOW'
+                block_reason = f'INST_DISTRIBUTION(score={activity_score:.0f})'
 
             # Gate 0: Fundamental block
             fund_info = fund_scores.get(sym, {})
@@ -2537,6 +2573,9 @@ def main():
                 'drift_mult': drift_mult,
                 'news_mult': news_mult,
                 'stock_sector': stock_sector,
+                'activity_score': activity_score,
+                'activity_signal': activity_signal,
+                'activity_adj': activity_adj,
             })
         except Exception as e:
             pass
@@ -2606,6 +2645,12 @@ def main():
             print(f"     Gate 11   Drift:    {drift_icon} mult={r['drift_mult']:.2f}")
             news_icon = "🟢" if r['news_mult'] >= 0.95 else "🟡" if r['news_mult'] >= 0.80 else "🔴"
             print(f"     Gate 12   News:     {news_icon} {r.get('stock_sector','?')} mult={r['news_mult']:.2f}")
+            # Activity Scanner display
+            act_score = r.get('activity_score', 0)
+            act_sig = r.get('activity_signal', 'N/A')
+            act_adj = r.get('activity_adj', 1.0)
+            act_icon = "🔥" if act_score >= 50 else "🟡" if act_score >= 35 else "⚪"
+            print(f"     Activity  Scanner:  {act_icon} Score={act_score:.0f}/100  {act_sig}  adj={act_adj:.2f}x")
             # Gate 13 display
             if r.get('gate13_attn'):
                 a = r['gate13_attn']
@@ -2624,7 +2669,7 @@ def main():
                 print(f"               Top feat: {', '.join(f'{n}({w:.2f})' for n, w in t['top_features'])}")
             print(f"     ── Position ──")
             print(f"     Kelly Size: ₹{r['kelly']['amount']:,.0f} ({r['kelly']['pct']:.1f}% of capital)")
-            print(f"     Combined Risk Mult: {r['combined_mult']:.2f}x  (macro×regime×garch×tail×drift×news)")
+            print(f"     Combined Risk Mult: {r['combined_mult']:.2f}x  (macro×regime×garch×tail×drift×news×activity)")
             eff_amount = r['kelly']['amount'] * r['combined_mult']
             print(f"     Effective Size: ₹{eff_amount:,.0f} ({eff_amount/ACCOUNT_SIZE*100:.1f}% of ₹{ACCOUNT_SIZE:,.0f})")
 
