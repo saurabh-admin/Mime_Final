@@ -917,11 +917,206 @@ class NewsIntelligenceEngine:
                     'affected_sectors': ev_cfg['sectors_amplified'],
                 })
 
+        # --- Severity Tier (derived from global_risk + events + sector damage) ---
+        avg_mult = sum(sector_multipliers.values()) / max(len(sector_multipliers), 1)
+        sectors_in_red = sum(1 for m in sector_multipliers.values() if m < 0.70)
+        sectors_in_yellow = sum(1 for m in sector_multipliers.values() if m < 0.90)
+
+        # Count UNIQUE event types (not raw article hits)
+        unique_events = list({e['event'] for e in global_events})
+        unique_critical = [ev for ev in unique_events
+                          if abs(GLOBAL_EVENTS.get(ev, {}).get('impact', 0)) >= 0.25]
+        unique_high = [ev for ev in unique_events
+                      if abs(GLOBAL_EVENTS.get(ev, {}).get('impact', 0)) >= 0.15]
+
+        # Reclassify RATE_CUT: it's a policy RESPONSE, not a crisis TRIGGER
+        # Don't count it toward severity escalation
+        crisis_triggers = [ev for ev in unique_events if ev not in ('RATE_CUT', 'STIMULUS')]
+        trigger_critical = [ev for ev in crisis_triggers
+                           if abs(GLOBAL_EVENTS.get(ev, {}).get('impact', 0)) >= 0.25]
+        trigger_high = [ev for ev in crisis_triggers
+                       if abs(GLOBAL_EVENTS.get(ev, {}).get('impact', 0)) >= 0.15]
+
+        n_critical = len(trigger_critical)
+        n_high = len(trigger_high)
+
+        if n_critical >= 3 or (global_risk < -0.5 and sectors_in_red >= 8):
+            severity_tier = 'BLACK_SWAN'
+        elif n_critical >= 2 or (global_risk < -0.3 and sectors_in_red >= 5):
+            severity_tier = 'CRISIS'
+        elif n_critical >= 1 or (global_risk < -0.2 and sectors_in_red >= 3):
+            severity_tier = 'SEVERE'
+        elif n_high >= 2 or (global_risk < -0.1 and sectors_in_yellow >= 5):
+            severity_tier = 'ELEVATED'
+        elif n_high >= 1 or global_risk < -0.05:
+            severity_tier = 'ROUTINE'
+        elif global_risk > 0.1 and avg_mult > 1.0:
+            severity_tier = 'POSITIVE'
+        else:
+            severity_tier = 'NONE'
+
+        # --- Confidence (how much data supports the assessment) ---
+        article_conf = min(1.0, len(articles) / 50)  # More articles = more confident
+        event_conf = min(1.0, len(global_events) / 3) if global_events else 0.5
+        consistency_conf = 1.0 if (
+            (severity_tier == 'NONE' and avg_mult > 0.95) or
+            (severity_tier in ('CRISIS', 'BLACK_SWAN') and avg_mult < 0.70) or
+            (severity_tier in ('ELEVATED', 'SEVERE') and avg_mult < 0.90)
+        ) else 0.6  # Penalize inconsistency
+        confidence = round((article_conf * 0.3 + event_conf * 0.3 + consistency_conf * 0.4) * 100)
+
+        # --- Events detected (standardized format) ---
+        events_detected = []
+        crisis_event_types = {'CONFLICT_ESCALATION', 'OIL_CRISIS', 'CURRENCY_CRISIS',
+                              'CREDIT_CRISIS', 'PANDEMIC_WAVE', 'FII_EXODUS'}
+        has_crisis_event = bool(crisis_event_types & set(unique_events))
+
+        for ev_name in unique_events:
+            ev_cfg = GLOBAL_EVENTS.get(ev_name, {})
+            matching = [e for e in global_events if e['event'] == ev_name]
+            # Reclassify RATE_CUT as policy response during crisis
+            if ev_name == 'RATE_CUT' and has_crisis_event:
+                ev_type = 'POLICY_RESPONSE'
+                level = 'CONTEXT'
+            else:
+                ev_type = ev_name
+                level = ('CRITICAL' if abs(ev_cfg.get('impact', 0)) >= 0.25 else
+                        'HIGH' if abs(ev_cfg.get('impact', 0)) >= 0.15 else 'MODERATE')
+            events_detected.append({
+                'type': ev_type,
+                'original_event': ev_name,
+                'level': level,
+                'keyword_hits': sum(e.get('keyword_count', 0) for e in matching),
+                'article_count': len(matching),
+                'impact': ev_cfg.get('impact', 0),
+            })
+
+        # --- Transmission Channels (derived from event types) ---
+        # Each event activates channels. Intensity = event impact × frequency weight.
+        transmission_channels = {}
+        event_channel_map = {
+            'OIL_CRISIS': ['OIL', 'INFLATION', 'FISCAL', 'CURRENCY'],  # Oil → import bill → INR
+            'CONFLICT_ESCALATION': ['OIL', 'SHIPPING', 'FII_FLOWS', 'INSURANCE', 'CURRENCY'],
+            'SHIPPING_DISRUPTION': ['SHIPPING', 'SUPPLY_CHAIN'],
+            'TRADE_WAR': ['SUPPLY_CHAIN', 'DEMAND', 'CURRENCY'],
+            'FII_EXODUS': ['FII_FLOWS', 'CURRENCY'],
+            'CURRENCY_CRISIS': ['CURRENCY', 'FII_FLOWS', 'INFLATION'],
+            'CREDIT_CRISIS': ['CREDIT', 'FII_FLOWS'],
+            'PANDEMIC_WAVE': ['DEMAND', 'SUPPLY_CHAIN'],
+            'INFLATION_SHOCK': ['INFLATION', 'FISCAL', 'CURRENCY'],  # Inflation → RBI → INR
+            'RATE_HIKE_SURPRISE': ['CREDIT', 'DEMAND'],
+            'RATE_CUT': ['CREDIT'],  # Policy response, mild channel
+            'CHINA_SLOWDOWN': ['DEMAND', 'SUPPLY_CHAIN'],
+            'STIMULUS': ['FISCAL', 'DEMAND'],
+        }
+
+        # Count article frequency per event for intensity weighting
+        event_article_count = {}
+        for ev in global_events:
+            event_article_count[ev['event']] = event_article_count.get(ev['event'], 0) + 1
+
+        for ev_name in unique_events:
+            ev_cfg = GLOBAL_EVENTS.get(ev_name, {})
+            mapped_channels = event_channel_map.get(ev_name, [])
+            base_impact = abs(ev_cfg.get('impact', 0.10))
+            # Frequency multiplier: more articles mentioning = higher conviction
+            freq = min(event_article_count.get(ev_name, 1), 100)
+            freq_mult = min(2.0, 1.0 + (freq / 50))  # Cap at 2x
+            intensity = base_impact * freq_mult
+
+            for ch in mapped_channels:
+                transmission_channels[ch] = round(
+                    transmission_channels.get(ch, 0) + intensity, 3)
+
+        # --- Asset Impacts (positive = price UP, negative = price DOWN) ---
+        asset_impacts = {}
+        # INR_USD: FII selling + currency crisis → INR weakens → USD/INR rate GOES UP
+        if 'CURRENCY' in transmission_channels or 'FII_FLOWS' in transmission_channels:
+            inr_impact = transmission_channels.get('CURRENCY', 0) + transmission_channels.get('FII_FLOWS', 0) * 0.5
+            if inr_impact > 0.05:
+                asset_impacts['INR_USD'] = round(inr_impact, 3)  # Positive = INR weakens (bad)
+        # Gold: risk-off → gold price GOES UP (positive = bullish for gold)
+        if global_risk < -0.1:
+            asset_impacts['GOLD'] = round(abs(global_risk) * 2, 3)  # Positive = gold rises
+        # Crude: oil/shipping disruption → supply squeeze → price GOES UP
+        if 'OIL' in transmission_channels:
+            asset_impacts['CRUDE_OIL'] = round(transmission_channels['OIL'], 3)  # Positive = crude rises
+        if 'SHIPPING' in transmission_channels:
+            asset_impacts['CRUDE_OIL'] = round(
+                asset_impacts.get('CRUDE_OIL', 0) + transmission_channels['SHIPPING'] * 0.5, 3)
+        # Bonds: inflation/rate hike → bond prices FALL (negative)
+        if 'INFLATION' in transmission_channels or 'CREDIT' in transmission_channels:
+            asset_impacts['GOVT_BONDS'] = round(-(
+                transmission_channels.get('INFLATION', 0) + transmission_channels.get('CREDIT', 0) * 0.5), 3)
+
+        # --- Self-Critical Reasoning ---
+        reasoning = []
+        if severity_tier in ('CRISIS', 'BLACK_SWAN'):
+            reasoning.append(f"SEVERITY {severity_tier}: {n_critical} unique critical trigger events "
+                           f"({', '.join(trigger_critical)}), "
+                           f"global risk {global_risk:+.3f}, {sectors_in_red} sectors in red zone")
+        if sectors_in_red >= 5:
+            worst = min(sector_multipliers, key=sector_multipliers.get)
+            reasoning.append(f"BROAD DAMAGE: {sectors_in_red} sectors below 0.70 — "
+                           f"worst is {worst} at {sector_multipliers[worst]:.3f}")
+        if 'FII_FLOWS' in transmission_channels:
+            reasoning.append(f"FII CHANNEL ACTIVE: FII flow pressure = "
+                           f"{transmission_channels['FII_FLOWS']:.2f} — expect INR weakness and index pressure")
+        if 'OIL' in transmission_channels:
+            reasoning.append(f"OIL CHANNEL: Crude supply risk intensity = "
+                           f"{transmission_channels['OIL']:.2f} — affects WPI, transport CPI, fiscal deficit")
+        if asset_impacts.get('INR_USD', 0) > 0.3:
+            reasoning.append(f"MACRO CHAIN: FII selling → INR weakens (USD/INR +{asset_impacts['INR_USD']:.3f}) → "
+                           f"import bill surge → CAD widens → RBI reserves pressure")
+        if asset_impacts.get('GOLD', 0) > 0.3:
+            reasoning.append(f"SAFE HAVEN: Risk-off → Gold rises (+{asset_impacts['GOLD']:.3f}) → "
+                           f"confirms flight to safety")
+        if asset_impacts.get('CRUDE_OIL', 0) > 0.3:
+            reasoning.append(f"OIL MACRO CHAIN: Supply disruption → Crude rises (+{asset_impacts['CRUDE_OIL']:.3f}) → "
+                           f"WPI/CPI up → fiscal deficit widens → RBI under pressure")
+        if 'SHIPPING' in transmission_channels:
+            reasoning.append(f"SUPPLY CHAIN: Shipping disruption intensity = "
+                           f"{transmission_channels['SHIPPING']:.2f} — 30-45 day buffer before earnings impact")
+        if severity_tier == 'NONE' and not global_events:
+            reasoning.append("NO EVENTS: Market in calm state. All sectors at baseline multipliers.")
+        if confidence < 50:
+            reasoning.append(f"LOW CONFIDENCE ({confidence}%): Insufficient data or internal inconsistency detected")
+
+        # Contradiction detection
+        event_names = [e['event'] for e in global_events]
+        has_crisis = any(ev in event_names for ev in
+                        ('CONFLICT_ESCALATION', 'OIL_CRISIS', 'CURRENCY_CRISIS',
+                         'CREDIT_CRISIS', 'PANDEMIC_WAVE', 'FII_EXODUS'))
+
+        if 'RATE_CUT' in event_names and has_crisis:
+            reasoning.append("RATE_CUT reclassified as POLICY_RESPONSE: Rate cut during "
+                           "active crisis is a central bank emergency measure, not a "
+                           "separate trigger event. Impact excluded from severity calculation.")
+        elif 'RATE_CUT' in event_names and 'INFLATION_SHOCK' in event_names:
+            reasoning.append("ANOMALY: RATE_CUT alongside INFLATION_SHOCK is contradictory. "
+                           "Central banks typically HIKE during inflation surges. "
+                           "Verify if rate cut is speculative or a policy error.")
+
+        if 'STIMULUS' in event_names and has_crisis:
+            reasoning.append("STIMULUS reclassified as CRISIS_RESPONSE: Fiscal stimulus "
+                           "during active crisis is government's counter-cyclical response.")
+
+        self_critical = {
+            'confidence': confidence / 100.0,
+            'reasoning': reasoning,
+            'consistency_check': 'PASS' if (
+                (severity_tier == 'NONE' and avg_mult > 0.95) or
+                (severity_tier in ('CRISIS', 'BLACK_SWAN') and avg_mult < 0.75) or
+                severity_tier not in ('NONE', 'CRISIS', 'BLACK_SWAN')
+            ) else 'FAIL — severity and sector multipliers are inconsistent',
+        }
+
         # --- Print Report ---
         if verbose:
             self._print_report(
                 articles, sector_scores, sector_multipliers,
-                global_risk, global_events, top_stories, alerts
+                global_risk, global_events, top_stories, alerts,
+                severity_tier, confidence
             )
 
         return {
@@ -932,6 +1127,12 @@ class NewsIntelligenceEngine:
             'sector_scores': sector_scores,
             'sector_multipliers': sector_multipliers,
             'global_risk_score': round(global_risk, 3),
+            'severity_tier': severity_tier,
+            'confidence': confidence,
+            'events_detected': events_detected,
+            'transmission_channels': transmission_channels,
+            'asset_impacts': asset_impacts,
+            'self_critical': self_critical,
             'top_stories': top_stories[:20],
             'alerts': alerts,
         }
@@ -947,13 +1148,30 @@ class NewsIntelligenceEngine:
             'sector_scores': scores,
             'sector_multipliers': mults,
             'global_risk_score': 0.0,
+            'severity_tier': 'NONE',
+            'confidence': 95,
+            'events_detected': [],
+            'transmission_channels': {},
+            'asset_impacts': {},
+            'self_critical': {'confidence': 0.95, 'reasoning': ['No news detected. Market at baseline.'], 'consistency_check': 'PASS'},
             'top_stories': [],
             'alerts': [],
         }
 
     def _print_report(self, articles, sector_scores, sector_multipliers,
-                      global_risk, global_events, top_stories, alerts):
+                      global_risk, global_events, top_stories, alerts,
+                      severity_tier='NONE', confidence=0):
         """Pretty-print the intelligence report"""
+
+        # --- Severity Banner ---
+        sev_icons = {
+            'BLACK_SWAN': '⬛ BLACK SWAN', 'CRISIS': '🔴 CRISIS', 'SEVERE': '🟠 SEVERE',
+            'ELEVATED': '🟡 ELEVATED', 'ROUTINE': '⚪ ROUTINE', 'NONE': '🟢 NONE',
+            'POSITIVE': '🟢 POSITIVE'
+        }
+        print(f"\n  {'█' * 50}")
+        print(f"  SEVERITY: {sev_icons.get(severity_tier, severity_tier)} | Confidence: {confidence}%")
+        print(f"  {'█' * 50}")
 
         # --- Alerts ---
         if alerts:
@@ -1098,8 +1316,14 @@ if __name__ == '__main__':
     save_data = {
         'timestamp': report['timestamp'],
         'articles_scanned': report['articles_scanned'],
+        'severity_tier': report['severity_tier'],
+        'confidence': report['confidence'],
         'global_risk_score': report['global_risk_score'],
         'global_events_unique': report['global_events_unique'],
+        'events_detected': report['events_detected'],
+        'transmission_channels': report['transmission_channels'],
+        'asset_impacts': report['asset_impacts'],
+        'self_critical': report['self_critical'],
         'sector_multipliers': report['sector_multipliers'],
         'sector_scores': report['sector_scores'],
         'alerts': report['alerts'],

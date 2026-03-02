@@ -78,6 +78,12 @@ DELIVERY_EXTREME_THRESHOLD = 70.0  # >70% = very strong hands
 OI_SPIKE_THRESHOLD = 1.3        # 1.3x normal OI = notable
 OI_EXTREME_THRESHOLD = 2.0      # 2x = unusual
 
+# --- LIQUIDITY FILTERS (critical for Next50/Midcap illiquid chains) ---
+MIN_TOTAL_OI = 1000             # Skip options analysis entirely if total OI < this
+MIN_STRIKE_OI = 50              # Don't flag a strike as "unusual" if absolute OI < this
+MIN_OI_FOR_PCR = 500            # PCR unreliable below this total OI per side
+MIN_OI_FOR_BUILDUP = 200        # Volume/OI buildup meaningless below this
+
 # Scoring weights (total = 100)
 WEIGHTS = {
     'volume_anomaly': 20,
@@ -342,10 +348,21 @@ class OptionsActivityDetector:
             # --- PCR (Put/Call Ratio) ---
             total_call_oi = calls['openInterest'].sum()
             total_put_oi = puts['openInterest'].sum()
-            if total_call_oi > 0:
+            total_oi = total_call_oi + total_put_oi
+
+            # --- LIQUIDITY GATE ---
+            # Illiquid chains produce garbage signals. Skip entirely.
+            if total_oi < MIN_TOTAL_OI:
+                result['alert'] = (f'⚠️ ILLIQUID chain (total OI={total_oi:,.0f} < '
+                                   f'{MIN_TOTAL_OI:,}) — options data unreliable, skipped')
+                result['options_score'] = 0.0
+                result['available'] = False  # Mark as not usable
+                return result
+
+            if total_call_oi > MIN_OI_FOR_PCR:
                 pcr = total_put_oi / total_call_oi
             else:
-                pcr = 1.0
+                pcr = 1.0  # Default neutral — too few calls to compute reliable PCR
 
             # PCR interpretation:
             # > 1.5 = extreme fear (contrarian bullish)
@@ -370,7 +387,10 @@ class OptionsActivityDetector:
             unusual_puts = []
 
             if avg_call_oi > 0:
-                hot_calls = call_oi[call_oi['openInterest'] > avg_call_oi * OI_EXTREME_THRESHOLD]
+                hot_calls = call_oi[
+                    (call_oi['openInterest'] > avg_call_oi * OI_EXTREME_THRESHOLD) &
+                    (call_oi['openInterest'] >= MIN_STRIKE_OI)  # Absolute floor
+                ]
                 for _, row in hot_calls.iterrows():
                     unusual_calls.append({
                         'strike': float(row['strike']),
@@ -381,7 +401,10 @@ class OptionsActivityDetector:
                     })
 
             if avg_put_oi > 0:
-                hot_puts = put_oi[put_oi['openInterest'] > avg_put_oi * OI_EXTREME_THRESHOLD]
+                hot_puts = put_oi[
+                    (put_oi['openInterest'] > avg_put_oi * OI_EXTREME_THRESHOLD) &
+                    (put_oi['openInterest'] >= MIN_STRIKE_OI)  # Absolute floor
+                ]
                 for _, row in hot_puts.iterrows():
                     unusual_puts.append({
                         'strike': float(row['strike']),
@@ -394,8 +417,10 @@ class OptionsActivityDetector:
             # --- Volume vs OI (Buildup Detection) ---
             call_vol_total = calls['volume'].sum() if 'volume' in calls.columns else 0
             put_vol_total = puts['volume'].sum() if 'volume' in puts.columns else 0
-            call_buildup = (call_vol_total > total_call_oi * 0.15) if total_call_oi > 0 else False
-            put_buildup = (put_vol_total > total_put_oi * 0.15) if total_put_oi > 0 else False
+            call_buildup = (call_vol_total > total_call_oi * 0.15 and
+                            total_call_oi >= MIN_OI_FOR_BUILDUP)
+            put_buildup = (put_vol_total > total_put_oi * 0.15 and
+                           total_put_oi >= MIN_OI_FOR_BUILDUP)
 
             # --- OI Concentration ---
             # Where is the wall? Highest call OI = resistance, highest put OI = support
@@ -492,7 +517,17 @@ class OptionsActivityDetector:
 
             total_call_oi = cdf['openInterest'].sum()
             total_put_oi = pdf['openInterest'].sum()
-            pcr = total_put_oi / total_call_oi if total_call_oi > 0 else 1.0
+            total_oi = total_call_oi + total_put_oi
+
+            # --- LIQUIDITY GATE ---
+            if total_oi < MIN_TOTAL_OI:
+                result['alert'] = (f'⚠️ ILLIQUID chain (total OI={total_oi:,.0f} < '
+                                   f'{MIN_TOTAL_OI:,}) — options data unreliable, skipped')
+                result['options_score'] = 0.0
+                result['available'] = False
+                return result
+
+            pcr = total_put_oi / total_call_oi if total_call_oi > MIN_OI_FOR_PCR else 1.0
 
             # Max pain from NSE data
             if spot_price > 0:
@@ -506,7 +541,10 @@ class OptionsActivityDetector:
             unusual_calls, unusual_puts = [], []
 
             if avg_call_oi > 0:
-                hot = cdf[cdf['openInterest'] > avg_call_oi * OI_EXTREME_THRESHOLD]
+                hot = cdf[
+                    (cdf['openInterest'] > avg_call_oi * OI_EXTREME_THRESHOLD) &
+                    (cdf['openInterest'] >= MIN_STRIKE_OI)
+                ]
                 for _, row in hot.iterrows():
                     unusual_calls.append({
                         'strike': float(row.get('strikePrice', 0)),
@@ -517,7 +555,10 @@ class OptionsActivityDetector:
                     })
 
             if avg_put_oi > 0:
-                hot = pdf[pdf['openInterest'] > avg_put_oi * OI_EXTREME_THRESHOLD]
+                hot = pdf[
+                    (pdf['openInterest'] > avg_put_oi * OI_EXTREME_THRESHOLD) &
+                    (pdf['openInterest'] >= MIN_STRIKE_OI)
+                ]
                 for _, row in hot.iterrows():
                     unusual_puts.append({
                         'strike': float(row.get('strikePrice', 0)),
@@ -535,8 +576,10 @@ class OptionsActivityDetector:
             # Volume vs OI buildup
             call_vol = cdf['totalTradedVolume'].sum() if 'totalTradedVolume' in cdf.columns else 0
             put_vol = pdf['totalTradedVolume'].sum() if 'totalTradedVolume' in pdf.columns else 0
-            call_buildup = (call_vol > total_call_oi * 0.15) if total_call_oi > 0 else False
-            put_buildup = (put_vol > total_put_oi * 0.15) if total_put_oi > 0 else False
+            call_buildup = (call_vol > total_call_oi * 0.15 and
+                            total_call_oi >= MIN_OI_FOR_BUILDUP)
+            put_buildup = (put_vol > total_put_oi * 0.15 and
+                           total_put_oi >= MIN_OI_FOR_BUILDUP)
 
             # Scoring
             options_score = 0.0
@@ -1414,7 +1457,9 @@ def get_stock_activity_score(scanner_report: Dict, symbol: str) -> Tuple[float, 
 # ============================================================
 
 if __name__ == '__main__':
-    # Default: scan NIFTY50
+    import sys
+
+    # Stock universes
     NIFTY50 = [
         'RELIANCE.NS', 'TCS.NS', 'HDFCBANK.NS', 'INFY.NS', 'ICICIBANK.NS',
         'HINDUNILVR.NS', 'SBIN.NS', 'BHARTIARTL.NS', 'BAJFINANCE.NS', 'ITC.NS',
@@ -1425,8 +1470,65 @@ if __name__ == '__main__':
         'JSWSTEEL.NS', 'ONGC.NS', 'COALINDIA.NS', 'TECHM.NS',
     ]
 
+    NIFTY_NEXT50 = [
+        'ADANIPORTS.NS', 'ADANIGREEN.NS', 'AMBUJACEM.NS', 'BANKBARODA.NS',
+        'BERGEPAINT.NS', 'BOSCHLTD.NS', 'BRITANNIA.NS', 'CHOLAFIN.NS',
+        'COLPAL.NS', 'DABUR.NS', 'DLF.NS', 'EICHERMOT.NS',
+        'GAIL.NS', 'GODREJCP.NS', 'GRASIM.NS', 'HAL.NS',
+        'HDFCAMC.NS', 'HEROMOTOCO.NS', 'HINDALCO.NS', 'HINDPETRO.NS',
+        'ICICIPRULI.NS', 'ICICIGI.NS', 'INDHOTEL.NS', 'INDUSINDBK.NS',
+        'IOC.NS', 'IRCTC.NS', 'JINDALSTEL.NS', 'JSWENERGY.NS',
+        'LTIM.NS', 'LUPIN.NS', 'MARICO.NS', 'MAXHEALTH.NS',
+        'MCDOWELL-N.NS', 'MOTHERSON.NS', 'NAUKRI.NS', 'NHPC.NS',
+        'NMDC.NS', 'OBEROIRLTY.NS', 'OFSS.NS', 'PEL.NS',
+        'PERSISTENT.NS', 'PIDILITIND.NS', 'PNB.NS', 'POLYCAB.NS',
+        'RECLTD.NS', 'SBICARD.NS', 'SBILIFE.NS', 'SHREECEM.NS',
+        'SIEMENS.NS', 'TATACONSUM.NS', 'TATAPOWER.NS', 'TATAMOTORS.NS',
+        'TORNTPHARM.NS', 'TRENT.NS', 'VEDL.NS', 'ZYDUSLIFE.NS',
+        # Actual NIFTY Next 50 constituents
+        'ABB.NS', 'BEL.NS', 'PETRONET.NS', 'HAVELLS.NS', 'GODREJPROP.NS',
+        'TVSMOTOR.NS', 'DIVISLAB.NS', 'IRFC.NS', 'IGL.NS', 'MUTHOOTFIN.NS',
+        'PFC.NS', 'INDUSTOWER.NS', 'JUBLFOOD.NS', 'PAGEIND.NS',
+    ]
+
+    NIFTY_100 = list(set(NIFTY50 + NIFTY_NEXT50))
+
+    MIDCAP = [
+        'ACC.NS', 'AUROPHARMA.NS', 'BALKRISIND.NS',
+        'BANDHANBNK.NS', 'BHEL.NS', 'BIOCON.NS',
+        'CANBK.NS', 'CONCOR.NS', 'COFORGE.NS', 'CROMPTON.NS',
+        'CUMMINSIND.NS', 'DEEPAKNTR.NS', 'DELHIVERY.NS',
+        'DIXON.NS', 'ESCORTS.NS', 'EXIDEIND.NS', 'FEDERALBNK.NS',
+        'FORTIS.NS', 'GLENMARK.NS', 'GMRINFRA.NS',
+        'IDFCFIRSTB.NS', 'IPCA.NS', 'LAURUSLABS.NS',
+        'LICHSGFIN.NS', 'LTF.NS', 'LTTS.NS', 'MANAPPURAM.NS',
+        'MFSL.NS', 'MGL.NS', 'MPHASIS.NS',
+        'NATIONALUM.NS', 'NAVINFLUOR.NS',
+        'PIIND.NS', 'PHOENIXLTD.NS', 'PRESTIGE.NS',
+        'PVRINOX.NS', 'RAMCOCEM.NS', 'SAIL.NS', 'SOLARINDS.NS',
+        'SRF.NS', 'SUNDARMFIN.NS', 'SYNGENE.NS', 'TATACHEM.NS',
+        'TATAELXSI.NS', 'TATACOMM.NS', 'THERMAX.NS', 'TORNTPOWER.NS',
+        'UBL.NS', 'UNIONBANK.NS', 'VOLTAS.NS',
+    ]
+
+    FULL_UNIVERSE = list(set(NIFTY_100 + MIDCAP))
+
+    # Select universe
+    if '--nifty50' in sys.argv:
+        scan_list = NIFTY50
+        scan_label = 'NIFTY 50'
+    elif '--full' in sys.argv:
+        scan_list = FULL_UNIVERSE
+        scan_label = f'FULL {len(FULL_UNIVERSE)} (NIFTY100 + MIDCAP)'
+    else:
+        # Default: NIFTY 100
+        scan_list = NIFTY_100
+        scan_label = f'NIFTY 100 ({len(NIFTY_100)} stocks)'
+
+    print(f"  Scan universe: {scan_label}")
+
     scanner = UnusualActivityScanner()
-    report = scanner.scan_all(NIFTY50, verbose=True)
+    report = scanner.scan_all(scan_list, verbose=True)
 
     # Save report
     os.makedirs('daily_output', exist_ok=True)
