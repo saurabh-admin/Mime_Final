@@ -267,6 +267,7 @@ MIDCAP = [
 FULL_UNIVERSE = list(set(NIFTY50 + NIFTY_NEXT50 + MIDCAP))
 
 FNO_LOT_SIZE = {
+    # NIFTY50 + NEXT50
     'RELIANCE': 250, 'HDFCBANK': 550, 'ICICIBANK': 1375, 'INFY': 300,
     'SBIN': 750, 'BAJFINANCE': 125, 'AXISBANK': 625, 'LT': 150,
     'TCS': 175, 'MARUTI': 100, 'HCLTECH': 350, 'TITAN': 225,
@@ -278,9 +279,35 @@ FNO_LOT_SIZE = {
     'HEROMOTOCO': 150, 'EICHERMOT': 150, 'BRITANNIA': 100, 'GRASIM': 475,
     'ASIANPAINT': 300, 'ULTRACEMCO': 100, 'TECHM': 600, 'BAJAJ-AUTO': 125,
     'INDUSINDBK': 500, 'APOLLOHOSP': 125, 'TATACONSUM': 675, 'LTIM': 200,
+    # BROADER F&O
     'DLF': 825, 'CHOLAFIN': 575, 'BEL': 3800, 'TATAPOWER': 2700,
     'HAL': 150, 'VEDL': 1550, 'BANKBARODA': 2700, 'PNB': 8000,
     'ZOMATO': 3450, 'IRCTC': 625, 'PERSISTENT': 200, 'COFORGE': 200,
+    'MUTHOOTFIN': 1050, 'MANAPPURAM': 4000, 'SHRIRAMFIN': 400,
+    'TRENT': 275, 'NESTLEIND': 50, 'BAJAJFINSV': 500, 'HDFCLIFE': 1100,
+    'ICICIPRULI': 1500, 'SBILIFE': 750, 'ICICIGI': 300, 'JIOFIN': 1500,
+    'LICI': 1000, 'IOC': 4350, 'NHPC': 10000, 'PFC': 1500,
+    'RECLTD': 1500, 'PETRONET': 3000, 'ADANIGREEN': 350, 'ADANIPOWER': 1600,
+    'ADANIENT': 250, 'SAIL': 5750, 'NMDC': 3350, 'CANBK': 5400,
+    'FEDERALBNK': 5000, 'IDFCFIRSTB': 7500, 'MPHASIS': 275,
+    'KPITTECH': 500, 'TATAELXSI': 175, 'ABB': 250, 'SIEMENS': 125,
+    'HAVELLS': 350, 'VOLTAS': 350, 'ESCORTS': 250, 'ASHOKLEY': 4000,
+    'PIIND': 175, 'PAGEIND': 15, 'DIXON': 75, 'POLYCAB': 100,
+    'AUROPHARMA': 425, 'LUPIN': 425, 'BIOCON': 2300, 'TORNTPHARM': 250,
+    'ALKEM': 150, 'GODREJCP': 500, 'MARICO': 1200, 'DABUR': 1250,
+    'COLPAL': 225, 'PIDILITIND': 250, 'SRIRAMCIT': 200,
+    'OBEROIRLTY': 300, 'GODREJPROP': 275, 'PRESTIGE': 325,
+    'INDHOTEL': 700, 'TATACOMM': 250, 'IDEA': 14000, 'DELHIVERY': 1625,
+    'MCX': 150, 'NAUKRI': 75, 'IRFC': 5000, 'PAYTM': 1250,
+    'SUNTV': 1000, 'PVR': 550, 'INDUSTOWER': 2250, 'CROMPTON': 1700,
+    'CUB': 3500, 'CANFINHOME': 650, 'CONCOR': 800, 'GUJGASLTD': 1250,
+    'MGL': 400, 'IGL': 1575, 'HINDPETRO': 2700, 'MRF': 5,
+    'DEEPAKNTR': 250, 'ATUL': 75, 'LICHSGFIN': 700, 'RBLBANK': 2500,
+    'BANDHANBNK': 3600, 'NATIONALUM': 3000, 'GMRINFRA': 5000,
+    'METROPOLIS': 200, 'LAURUSLABS': 1450, 'GRANULES': 1600,
+    'BALRAMCHIN': 1600, 'IEX': 3750, 'CHAMBLFERT': 1500,
+    'GNFC': 1000, 'EXIDEIND': 1200, 'AMBUJACEM': 750, 'ACC': 300,
+    'RAMCOCEM': 750, 'DALMIACEM': 350, 'SHREECEM': 25,
 }
 
 CROSS_ASSETS = {
@@ -876,10 +903,20 @@ def main():
         regime_risk = regime_result.get(rm_key, 0.5)
         print(f"  Risk Mult:  {regime_risk:.2f}")
         print(f"  Strategy:   {regime_result.get('strategy', 'N/A')}")
-        hurst_key = 'hurst_dfa' if 'hurst_dfa' in regime_result else 'hurst'
-        print(f"  Hurst:      {regime_result.get(hurst_key, 0):.3f}")
-        print(f"  Confidence: {regime_result.get('confidence', 0):.2f}")
+        # Original returns 'dfa_hurst', fallback returns 'hurst'
+        hurst_val = regime_result.get('dfa_hurst', regime_result.get('hurst_dfa', regime_result.get('hurst', 0)))
+        print(f"  Hurst:      {hurst_val:.3f}")
+        # Original returns 'combined_confidence', fallback returns 'confidence'
+        conf_val = regime_result.get('combined_confidence', regime_result.get('confidence', 0))
+        print(f"  Confidence: {conf_val:.2f}")
         print(f"  Method:     {regime_result.get('method', 'original')}")
+        # Extra diagnostics from original RegimeDetector
+        if 'hmm_confidence' in regime_result:
+            print(f"  HMM Conf:   {regime_result['hmm_confidence']:.3f}")
+            print(f"  DFA Conf:   {regime_result.get('dfa_confidence', 0):.3f}")
+            print(f"  Stability:  {regime_result.get('regime_stability', 0):.1f}%")
+            print(f"  Next Likely:{regime_result.get('probable_next_regime', '?')}")
+            print(f"  Fractal:    {regime_result.get('fractal_regime', '?')}")
     else:
         regime_result = {'regime': 'UNKNOWN', 'risk_mult': 0.5}
         regime_risk = 0.5
@@ -1492,6 +1529,371 @@ def main():
     if news_report:
         print(f"  News: {news_report.get('severity_tier','NONE')} | "
               f"Channels: {', '.join(news_report.get('transmission_channels', {}).keys()) or 'none'}")
+
+    # ============================================================
+    # NIFTY OPTIONS ANALYSIS (BSM + VRP-Guided)
+    # Works even when NSE API is down — uses BSM math
+    # ============================================================
+    print("\n" + "=" * 78)
+    print("🎯 NIFTY OPTIONS ANALYSIS (BSM + VRP-Guided)")
+    print("=" * 78)
+
+    try:
+        spot = nifty_df['Close'].values.astype(float)[-1] if nifty_df is not None else 24866
+        vix_now = vix_val if vix_val > 0 else 17.0
+        sigma = vix_now / 100
+        R = 0.07  # RBI rate
+        rl = round(spot / 50) * 50  # Round to nearest 50
+
+        # DTE
+        today = datetime.now()
+        weekday = today.weekday()
+        dte_weekly = max(1, (3 - weekday) % 7 + 1)  # Next Thursday
+        dte_monthly = max(5, 28 - today.day)
+        T_w = dte_weekly / 365
+        T_m = dte_monthly / 365
+
+        # Realized vol & VRP
+        if nifty_df is not None and len(nifty_df) > 25:
+            nc = nifty_df['Close'].values.astype(float)
+            rv = float(np.std(np.diff(np.log(nc[-21:]))) * np.sqrt(252) * 100)
+        else:
+            rv = 14.0
+        vrp_val = vix_now - rv
+        garch_fwd = garch_result.get('garch_forecast', garch_result.get('avg_forecast_vol', rv)) if garch_result else rv
+
+        # Daily/weekly expected move
+        dm = spot * sigma / np.sqrt(252)
+        wm = spot * sigma / np.sqrt(52)
+
+        print(f"\n  📊 MARKET CONTEXT")
+        print(f"  {'─'*60}")
+        print(f"  Spot:   {spot:,.1f}  (ATM: {rl})")
+        print(f"  IV:     {vix_now:.1f}%    RV(20d): {rv:.1f}%    VRP: {vrp_val:+.1f}%")
+        print(f"  GARCH:  {garch_fwd:.1f}%")
+        print(f"  Regime: {regime_result.get('regime','?')}")
+        print(f"  Daily move: +/-{dm:.0f} pts  |  Weekly: +/-{wm:.0f} pts")
+        print(f"  1-sigma range: {spot-dm:.0f} — {spot+dm:.0f}")
+        print(f"  2-sigma range: {spot-2*dm:.0f} — {spot+2*dm:.0f}")
+        print(f"\n  📅 EXPIRY: Weekly {dte_weekly} DTE  |  Monthly {dte_monthly} DTE")
+
+        # VRP Signal
+        print(f"\n  💰 VOLATILITY EDGE")
+        print(f"  {'─'*60}")
+        if vrp_val > 3:
+            print(f"  🟢 STRONG VRP +{vrp_val:.1f}% — IV overpriced, SELL premium")
+        elif vrp_val > 1:
+            print(f"  🟡 Mild VRP +{vrp_val:.1f}% — slight edge selling premium")
+        elif vrp_val > -1:
+            print(f"  ⚪ Neutral VRP {vrp_val:+.1f}% — no vol edge")
+        else:
+            print(f"  🔴 Negative VRP {vrp_val:+.1f}% — BUY premium (straddle/strangle)")
+
+        # Strategy recommendations
+        regime_name = regime_result.get('regime', 'UNKNOWN')
+        strategies = []
+
+        print(f"\n  📋 STRATEGY RECOMMENDATIONS")
+        print(f"  {'─'*60}")
+
+        if 'CRISIS' in regime_name or vix_now > 20:
+            # Crisis: Hedge mode
+            put_k = rl - 200
+            put_prem = _bsm_price(spot, put_k, T_w, R, sigma, 'PE')
+            print(f"\n  ⚠️  HIGH VOL REGIME — prioritize hedging")
+            print(f"\n  1. PROTECTIVE PUT (Weekly)")
+            print(f"     Buy {put_k} PE @ Rs {put_prem:.1f}")
+            print(f"     Cost: Rs {put_prem * 75:.0f} (1 lot)")
+            print(f"     Protects below {put_k}")
+
+            # Bear Put Spread
+            bp_buy = rl
+            bp_sell = rl - 300
+            bp_buy_p = _bsm_price(spot, bp_buy, T_w, R, sigma, 'PE')
+            bp_sell_p = _bsm_price(spot, bp_sell, T_w, R, sigma, 'PE')
+            net_debit = bp_buy_p - bp_sell_p
+            print(f"\n  2. BEAR PUT SPREAD (Weekly)")
+            print(f"     Buy {bp_buy} PE @ Rs {bp_buy_p:.1f}")
+            print(f"     Sell {bp_sell} PE @ Rs {bp_sell_p:.1f}")
+            print(f"     Net Debit: Rs {net_debit:.1f}  |  Max Profit: Rs {300 - net_debit:.1f}")
+            print(f"     Cost: Rs {net_debit * 75:.0f}  |  Max Profit: Rs {(300-net_debit)*75:.0f}")
+
+        elif vrp_val > 1.5:
+            # Sell premium mode
+            ce_k = rl + round(dm / 50) * 50 + 100
+            pe_k = rl - round(dm / 50) * 50 - 100
+            ce_prem = _bsm_price(spot, ce_k, T_w, R, sigma, 'CE')
+            pe_prem = _bsm_price(spot, pe_k, T_w, R, sigma, 'PE')
+            total_prem = ce_prem + pe_prem
+
+            print(f"\n  1. SHORT STRANGLE (Weekly) — VRP edge")
+            print(f"     Sell {ce_k} CE @ Rs {ce_prem:.1f}")
+            print(f"     Sell {pe_k} PE @ Rs {pe_prem:.1f}")
+            print(f"     Total Premium: Rs {total_prem:.1f} (Rs {total_prem*75:.0f} per lot)")
+            print(f"     Breakevens: {pe_k-total_prem:.0f} — {ce_k+total_prem:.0f}")
+            print(f"     Risk: UNLIMITED | SL: Exit if premium doubles")
+
+            # Iron Condor (defined risk version)
+            ic_ce_buy = ce_k + 200
+            ic_pe_buy = pe_k - 200
+            ic_ce_b_prem = _bsm_price(spot, ic_ce_buy, T_w, R, sigma, 'CE')
+            ic_pe_b_prem = _bsm_price(spot, ic_pe_buy, T_w, R, sigma, 'PE')
+            ic_credit = total_prem - ic_ce_b_prem - ic_pe_b_prem
+            ic_max_loss = 200 - ic_credit
+
+            print(f"\n  2. IRON CONDOR (Weekly) — defined risk")
+            print(f"     Sell {ce_k} CE / Buy {ic_ce_buy} CE")
+            print(f"     Sell {pe_k} PE / Buy {ic_pe_buy} PE")
+            print(f"     Net Credit: Rs {ic_credit:.1f} (Rs {ic_credit*75:.0f} per lot)")
+            print(f"     Max Loss: Rs {ic_max_loss:.1f} (Rs {ic_max_loss*75:.0f} per lot)")
+            print(f"     RR Ratio: 1:{ic_max_loss/ic_credit:.1f}")
+
+        # Bull Call Spread (if directional up)
+        bc_buy = rl
+        bc_sell = rl + 300
+        bc_buy_p = _bsm_price(spot, bc_buy, T_w, R, sigma, 'CE')
+        bc_sell_p = _bsm_price(spot, bc_sell, T_w, R, sigma, 'CE')
+        bc_debit = bc_buy_p - bc_sell_p
+
+        print(f"\n  3. BULL CALL SPREAD (Weekly) — if bullish")
+        print(f"     Buy {bc_buy} CE @ Rs {bc_buy_p:.1f}")
+        print(f"     Sell {bc_sell} CE @ Rs {bc_sell_p:.1f}")
+        print(f"     Net Debit: Rs {bc_debit:.1f}  |  Max Profit: Rs {300 - bc_debit:.1f}")
+        print(f"     Cost: Rs {bc_debit * 75:.0f}  |  Max Profit: Rs {(300-bc_debit)*75:.0f}")
+
+        # Straddle
+        atm_ce = _bsm_price(spot, rl, T_w, R, sigma, 'CE')
+        atm_pe = _bsm_price(spot, rl, T_w, R, sigma, 'PE')
+        straddle_cost = atm_ce + atm_pe
+
+        print(f"\n  4. LONG STRADDLE (Weekly) — if expecting big move")
+        print(f"     Buy {rl} CE @ Rs {atm_ce:.1f}")
+        print(f"     Buy {rl} PE @ Rs {atm_pe:.1f}")
+        print(f"     Total Cost: Rs {straddle_cost:.1f} (Rs {straddle_cost*75:.0f} per lot)")
+        print(f"     Breakevens: {rl-straddle_cost:.0f} / {rl+straddle_cost:.0f}")
+        print(f"     Need {straddle_cost/spot*100:.1f}% move to profit")
+
+        # ============================================================
+        # STOCK F&O SCANNER — Liquid + High Momentum Only
+        # Scans all FNO stocks, filters by liquidity & momentum,
+        # recommends options + futures trades
+        # ============================================================
+        print(f"\n  {'═'*60}")
+        print(f"  📊 STOCK F&O SCANNER — Liquid High-Momentum Trades")
+        print(f"  {'═'*60}")
+
+        # Build F&O candidates from pipeline results
+        fno_candidates = []
+        for r in results:
+            sym = r['symbol']
+            if sym not in FNO_LOT_SIZE:
+                continue
+
+            lot = FNO_LOT_SIZE[sym]
+            px = r['price']
+            f = r['features']
+            mom = f['momentum_20d']
+            rsi = f['rsi_14']
+            vol_ratio = f.get('volume_confirm', 1.0)  # volume vs 20d avg
+
+            # Fetch avg volume from stock data
+            sym_ns = sym + '.NS'
+            avg_vol = 0
+            if sym_ns in stock_data and 'Volume' in stock_data[sym_ns].columns:
+                vols = stock_data[sym_ns]['Volume'].values[-20:]
+                avg_vol = float(np.mean(vols)) if len(vols) > 0 else 0
+
+            # Lot value (proxy for options liquidity — higher = more institutional interest)
+            lot_value = lot * px
+
+            # Liquidity score: avg daily volume * price = daily turnover
+            daily_turnover = avg_vol * px
+
+            fno_candidates.append({
+                'symbol': sym, 'price': px, 'lot': lot, 'signal': r['signal'],
+                'momentum': mom, 'rsi': rsi, 'vol_ratio': vol_ratio,
+                'avg_vol': avg_vol, 'lot_value': lot_value,
+                'daily_turnover': daily_turnover,
+                'combined_mult': r['combined_mult'],
+                'sector': r.get('news_sector', '?'),
+                'chg': r['chg'], 'features': f,
+                'nn_active': r['nn_active'],
+            })
+
+        # FILTER 1: Liquidity — avg daily turnover > 50 crore (500M)
+        MIN_TURNOVER = 500_000_000  # 50 crore daily
+        liquid = [c for c in fno_candidates if c['daily_turnover'] > MIN_TURNOVER]
+
+        # FILTER 2: High Momentum — |20d momentum| > 3%
+        MIN_MOM = 0.03
+        high_mom = [c for c in liquid if abs(c['momentum']) > MIN_MOM]
+
+        print(f"\n  Scanned: {len(fno_candidates)} FNO stocks")
+        print(f"  Liquid (>{MIN_TURNOVER/10000000:.0f}cr turnover): {len(liquid)}")
+        print(f"  High Momentum (>{MIN_MOM:.0%}): {len(high_mom)}")
+
+        if not high_mom:
+            high_mom = sorted(liquid, key=lambda x: abs(x['momentum']), reverse=True)[:15]
+            print(f"  Relaxed filter — showing top {len(high_mom)} by momentum")
+
+        # Split into BULLISH and BEARISH
+        bullish = sorted([c for c in high_mom if c['momentum'] > 0], key=lambda x: x['momentum'], reverse=True)
+        bearish = sorted([c for c in high_mom if c['momentum'] < 0], key=lambda x: x['momentum'])
+
+        # ── BULLISH F&O TRADES (CE + Bull Spreads + Long Futures) ──
+        if bullish:
+            print(f"\n  🟢 BULLISH F&O TRADES — {len(bullish)} stocks (Buy CE / Bull Spreads / Long Futures)")
+            print(f"  {'─'*100}")
+            print(f"  {'Symbol':11s} {'Price':>7s} {'Mom':>6s} {'RSI':>5s} {'VolR':>5s} {'Turnover':>10s} "
+                  f"{'Signal':>8s} {'CE Strike':>9s} {'Prem':>6s} {'Cost':>8s} {'Futures':>10s}")
+            print(f"  {'─'*100}")
+
+            for c in bullish[:15]:
+                px = c['price']
+                lot = c['lot']
+                # ATM CE
+                step = 50 if px > 500 else (10 if px > 100 else 5)
+                atm = round(px / step) * step
+                ce_prem = _bsm_price(px, atm, T_w, R, sigma, 'CE')
+                ce_cost = ce_prem * lot
+
+                # Futures P&L estimate (1% move)
+                fut_pnl_1pct = px * 0.01 * lot
+
+                # Turnover in crore
+                to_cr = c['daily_turnover'] / 10000000
+
+                sig_tag = c['signal'][:8]
+
+                print(f"  {c['symbol']:11s} {px:7.1f} {c['momentum']:+5.1%} {c['rsi']:5.1f} "
+                      f"{c['vol_ratio']:4.1f}x {to_cr:8.0f}cr {sig_tag:>8s} "
+                      f"{atm:9.0f} {ce_prem:6.1f} {ce_cost:8.0f} {fut_pnl_1pct:9.0f}/1%")
+
+            # Top 3 detailed recommendations
+            print(f"\n  {'─'*100}")
+            print(f"  🎯 TOP BULLISH PICKS (detailed)")
+            for i, c in enumerate(bullish[:3], 1):
+                px = c['price']
+                lot = c['lot']
+                step = 50 if px > 500 else (10 if px > 100 else 5)
+                atm = round(px / step) * step
+                otm = atm + step * 2  # 2 strikes OTM
+
+                ce_atm = _bsm_price(px, atm, T_w, R, sigma, 'CE')
+                ce_otm = _bsm_price(px, otm, T_w, R, sigma, 'CE')
+                spread_debit = ce_atm - ce_otm
+                spread_max_profit = (otm - atm) - spread_debit
+
+                # Greeks
+                d1_val = (np.log(px/atm) + (R + 0.5*sigma**2)*T_w) / (sigma*np.sqrt(T_w)) if T_w > 0 else 0
+                delta = float(_norm.cdf(d1_val)) if T_w > 0 else 0.5
+                theta_day = -(px * _norm.pdf(d1_val) * sigma) / (2*np.sqrt(T_w)*365) if T_w > 0 else 0
+
+                # Futures margin estimate (~15% of lot value)
+                fut_margin = px * lot * 0.15
+
+                print(f"\n  #{i} {c['symbol']} — {c['sector']} | Mom: {c['momentum']:+.1%} | RSI: {c['rsi']:.1f}")
+                print(f"     Price: Rs {px:,.1f} | Lot: {lot} | Lot Value: Rs {px*lot:,.0f}")
+                print(f"     ── Option A: Buy {atm} CE (ATM) ──")
+                print(f"        Premium: Rs {ce_atm:.1f} | Cost: Rs {ce_atm*lot:,.0f} | Delta: {delta:.2f}")
+                print(f"        Theta: Rs {abs(theta_day)*lot:.0f}/day decay | SL: Rs {ce_atm*0.4:.1f}")
+                print(f"        Target: Rs {ce_atm*2.5:.1f} (2.5x) = Rs {ce_atm*2.5*lot:,.0f}")
+                print(f"     ── Option B: Bull Call Spread {atm}/{otm} ──")
+                print(f"        Debit: Rs {spread_debit:.1f} | Cost: Rs {spread_debit*lot:,.0f}")
+                print(f"        Max Profit: Rs {spread_max_profit:.1f} (Rs {spread_max_profit*lot:,.0f})")
+                print(f"        RR: 1:{spread_max_profit/spread_debit:.1f}" if spread_debit > 0 else "")
+                print(f"     ── Option C: Long Futures ──")
+                print(f"        Margin: ~Rs {fut_margin:,.0f} | 1% move = Rs {px*0.01*lot:,.0f}")
+                print(f"        SL: {px*(1-0.015):.1f} (-1.5%) | Target: {px*(1+0.03):.1f} (+3%)")
+
+        # ── BEARISH F&O TRADES (PE + Bear Spreads + Short Futures) ──
+        if bearish:
+            print(f"\n  🔴 BEARISH F&O TRADES — {len(bearish)} stocks (Buy PE / Bear Spreads / Short Futures)")
+            print(f"  {'─'*100}")
+            print(f"  {'Symbol':11s} {'Price':>7s} {'Mom':>6s} {'RSI':>5s} {'VolR':>5s} {'Turnover':>10s} "
+                  f"{'Signal':>8s} {'PE Strike':>9s} {'Prem':>6s} {'Cost':>8s} {'Futures':>10s}")
+            print(f"  {'─'*100}")
+
+            for c in bearish[:15]:
+                px = c['price']
+                lot = c['lot']
+                step = 50 if px > 500 else (10 if px > 100 else 5)
+                atm = round(px / step) * step
+                pe_prem = _bsm_price(px, atm, T_w, R, sigma, 'PE')
+                pe_cost = pe_prem * lot
+                fut_pnl_1pct = px * 0.01 * lot
+                to_cr = c['daily_turnover'] / 10000000
+                sig_tag = c['signal'][:8]
+
+                print(f"  {c['symbol']:11s} {px:7.1f} {c['momentum']:+5.1%} {c['rsi']:5.1f} "
+                      f"{c['vol_ratio']:4.1f}x {to_cr:8.0f}cr {sig_tag:>8s} "
+                      f"{atm:9.0f} {pe_prem:6.1f} {pe_cost:8.0f} {fut_pnl_1pct:9.0f}/1%")
+
+            # Top 3 detailed recommendations
+            print(f"\n  {'─'*100}")
+            print(f"  🎯 TOP BEARISH PICKS (detailed)")
+            for i, c in enumerate(bearish[:3], 1):
+                px = c['price']
+                lot = c['lot']
+                step = 50 if px > 500 else (10 if px > 100 else 5)
+                atm = round(px / step) * step
+                otm = atm - step * 2  # 2 strikes OTM
+
+                pe_atm = _bsm_price(px, atm, T_w, R, sigma, 'PE')
+                pe_otm = _bsm_price(px, otm, T_w, R, sigma, 'PE')
+                spread_debit = pe_atm - pe_otm
+                spread_max_profit = (atm - otm) - spread_debit
+
+                d1_val = (np.log(px/atm) + (R + 0.5*sigma**2)*T_w) / (sigma*np.sqrt(T_w)) if T_w > 0 else 0
+                delta = float(_norm.cdf(d1_val) - 1) if T_w > 0 else -0.5
+                theta_day = -(px * _norm.pdf(d1_val) * sigma) / (2*np.sqrt(T_w)*365) if T_w > 0 else 0
+
+                fut_margin = px * lot * 0.15
+
+                print(f"\n  #{i} {c['symbol']} — {c['sector']} | Mom: {c['momentum']:+.1%} | RSI: {c['rsi']:.1f}")
+                print(f"     Price: Rs {px:,.1f} | Lot: {lot} | Lot Value: Rs {px*lot:,.0f}")
+                print(f"     ── Option A: Buy {atm} PE (ATM) ──")
+                print(f"        Premium: Rs {pe_atm:.1f} | Cost: Rs {pe_atm*lot:,.0f} | Delta: {delta:.2f}")
+                print(f"        Theta: Rs {abs(theta_day)*lot:.0f}/day decay | SL: Rs {pe_atm*0.4:.1f}")
+                print(f"        Target: Rs {pe_atm*2.5:.1f} (2.5x) = Rs {pe_atm*2.5*lot:,.0f}")
+                print(f"     ── Option B: Bear Put Spread {atm}/{otm} ──")
+                print(f"        Debit: Rs {spread_debit:.1f} | Cost: Rs {spread_debit*lot:,.0f}")
+                print(f"        Max Profit: Rs {spread_max_profit:.1f} (Rs {spread_max_profit*lot:,.0f})")
+                print(f"        RR: 1:{spread_max_profit/spread_debit:.1f}" if spread_debit > 0 else "")
+                print(f"     ── Option C: Short Futures ──")
+                print(f"        Margin: ~Rs {fut_margin:,.0f} | 1% move = Rs {px*0.01*lot:,.0f}")
+                print(f"        SL: {px*(1+0.015):.1f} (+1.5%) | Target: {px*(1-0.03):.1f} (-3%)")
+
+        # ── PREMIUM SELLING (High VRP stocks) ──
+        if vrp_val > 1.5:
+            # Stocks with low momentum = good for selling strangles
+            range_bound = sorted([c for c in liquid if abs(c['momentum']) < 0.03],
+                                 key=lambda x: x['daily_turnover'], reverse=True)
+            if range_bound:
+                print(f"\n  💰 PREMIUM SELLING — Range-bound Liquid Stocks (VRP: +{vrp_val:.1f}%, Monthly expiry)")
+                print(f"  {'─'*100}")
+                print(f"  {'Symbol':11s} {'Price':>7s} {'Mom':>6s} {'RSI':>5s} {'Turnover':>10s} "
+                      f"{'CE Sell':>8s} {'PE Sell':>8s} {'Credit':>7s} {'LotCred':>9s}")
+                print(f"  {'─'*100}")
+
+                for c in range_bound[:10]:
+                    px = c['price']
+                    lot = c['lot']
+                    step = 50 if px > 500 else (10 if px > 100 else 5)
+                    atm = round(px / step) * step
+                    ce_k = atm + step * 2  # 2 strikes OTM (tighter = more premium)
+                    pe_k = atm - step * 2
+                    ce_p = _bsm_price(px, ce_k, T_m, R, sigma, 'CE')  # Monthly for premium selling
+                    pe_p = _bsm_price(px, pe_k, T_m, R, sigma, 'PE')
+                    credit = ce_p + pe_p
+                    to_cr = c['daily_turnover'] / 10000000
+
+                    print(f"  {c['symbol']:11s} {px:7.1f} {c['momentum']:+5.1%} {c['rsi']:5.1f} "
+                          f"{to_cr:8.0f}cr {ce_k:8.0f} {pe_k:8.0f} {credit:6.1f} {credit*lot:9.0f}")
+
+    except Exception as e:
+        print(f"  ⚠️ Options analysis error: {e}")
+        import traceback; traceback.print_exc()
 
     # ── Save ──
     os.makedirs('daily_output', exist_ok=True)
