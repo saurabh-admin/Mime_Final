@@ -3,7 +3,7 @@
 daily_signals_v2.py — FULL MIME V8 Pipeline
 
 Integrates ALL 13 gates from AetherNEXUS v4.2:
-  Gate 1-2:  Trained Neural Net Ensemble (3 A2C models)
+  Gate 1-2:  AutoTrainer PPO+FiLM (primary) + Neural Ensemble (secondary)
   Gate 3:    Regime Detection (HMM or statistical fallback)
   Gate 4:    GARCH Volatility Forecasting + VRP
   Gate 5-7:  Extended Quant Features (Kalman, Bollinger, MACD, RSI, Hill)
@@ -57,6 +57,13 @@ try:
     HAS_GATE12 = True
 except ImportError:
     HAS_GATE12 = False
+
+# Optional: AutoTrainer PPO+FiLM (upgrade to Gate 1-2)
+try:
+    from autotrainer_bridge import AutoTrainerSignalEngine
+    HAS_AUTOTRAINER = True
+except ImportError:
+    HAS_AUTOTRAINER = False
 
 # Optional: Unusual Activity Scanner
 try:
@@ -1894,6 +1901,22 @@ def main():
     # --- Load Modules ---
     print("\n🔧 Initializing modules...")
     neural = NeuralEnsemble('models_ensemble')
+
+    # AutoTrainer PPO+FiLM — regime-aware upgrade to Gate 1-2
+    at_engine = None
+    if HAS_AUTOTRAINER:
+        try:
+            at_engine = AutoTrainerSignalEngine()
+            if at_engine.model_loaded:
+                print(f"  ✅ AutoTrainer PPO+FiLM loaded (step={at_engine.model_step}, "
+                      f"sharpe={at_engine.model_sharpe:.2f}, date={at_engine.model_date})")
+            else:
+                at_engine = None
+                print("  ⚠️ AutoTrainer: no model found — using NeuralEnsemble only")
+        except Exception as e:
+            at_engine = None
+            print(f"  ⚠️ AutoTrainer init failed: {e} — using NeuralEnsemble only")
+
     regime_det = RegimeDetector()
     garch = GARCHForecaster()
     vrp_engine = VarianceRiskPremium()
@@ -2200,23 +2223,45 @@ def main():
                 chg = (c[-1] / c[-2] - 1) * 100
                 atr = compute_atr(df)
 
-                # Gate 1-2: Neural Net
-                nn_result = neural.predict(nn_feat) if nn_feat is not None else None
-                if nn_result:
-                    signal = nn_result['signal']
-                    conf = nn_result['confidence']
-                else:
-                    mom = features.get('momentum_20d', 0)
-                    rsi = features.get('rsi', 50)
-                    trend_str = features.get('trend_strength', 0)
-                    score = (1 if mom > 0.02 else -1 if mom < -0.02 else 0) + \
-                            (1 if rsi < 35 else -1 if rsi > 65 else 0) + \
-                            (1 if trend_str > 0.5 else -1 if trend_str < -0.5 else 0)
-                    if score >= 2: signal, conf = 'STRONG_BUY', 'HIGH'
-                    elif score >= 1: signal, conf = 'BUY', 'MEDIUM'
-                    elif score <= -2: signal, conf = 'STRONG_SELL', 'HIGH'
-                    elif score <= -1: signal, conf = 'SELL', 'MEDIUM'
-                    else: signal, conf = 'HOLD', 'LOW'
+                # Gate 1-2: Neural Net + AutoTrainer
+                signal = 'HOLD'
+                conf = 'LOW'
+                nn_result = None
+
+                # PRIMARY: AutoTrainer PPO+FiLM
+                if at_engine is not None:
+                    try:
+                        v = df['Volume'].values.astype(float) if 'Volume' in df.columns else None
+                        at_raw = at_engine.generate_signal(c, v, symbol=sym)
+                        at_conf = at_raw.get('confidence', 0)
+                        at_act = at_raw.get('action', 'HOLD')
+                        if at_act != 'HOLD' and at_conf >= 0.55:
+                            signal = at_act
+                            conf = 'HIGH' if at_conf > 0.70 else 'MEDIUM'
+                            nn_result = {'signal': signal, 'confidence': conf,
+                                         'avg_confidence': at_conf, 'engine': 'autotrainer'}
+                    except Exception:
+                        pass
+
+                # SECONDARY: NeuralEnsemble (if AT didn't produce a signal)
+                if signal == 'HOLD':
+                    old_nn = neural.predict(nn_feat) if nn_feat is not None else None
+                    if old_nn:
+                        signal = old_nn['signal']
+                        conf = old_nn['confidence']
+                        nn_result = old_nn
+                    else:
+                        mom = features.get('momentum_20d', 0)
+                        rsi = features.get('rsi', 50)
+                        trend_str = features.get('trend_strength', 0)
+                        score = (1 if mom > 0.02 else -1 if mom < -0.02 else 0) + \
+                                (1 if rsi < 35 else -1 if rsi > 65 else 0) + \
+                                (1 if trend_str > 0.5 else -1 if trend_str < -0.5 else 0)
+                        if score >= 2: signal, conf = 'STRONG_BUY', 'HIGH'
+                        elif score >= 1: signal, conf = 'BUY', 'MEDIUM'
+                        elif score <= -2: signal, conf = 'STRONG_SELL', 'HIGH'
+                        elif score <= -1: signal, conf = 'SELL', 'MEDIUM'
+                        else: signal, conf = 'HOLD', 'LOW'
 
                 # Gate 3: Regime per stock
                 stock_regime = regime_det.detect(c, df['High'].values.astype(float),
@@ -2375,9 +2420,80 @@ def main():
             chg = (c[-1] / c[-2] - 1) * 100
             atr = compute_atr(df)
 
-            # Gate 1-2: Neural Net Ensemble
-            nn_result = neural.predict(nn_feat) if nn_feat is not None else None
-            if nn_result:
+            # Gate 1-2: Neural Net Ensemble + AutoTrainer
+            nn_result = None
+            at_result = None
+
+            # PRIMARY: AutoTrainer PPO+FiLM (regime-aware)
+            if at_engine is not None:
+                try:
+                    v = df['Volume'].values.astype(float) if 'Volume' in df.columns else None
+                    at_raw = at_engine.generate_signal(c, v, symbol=sym)
+                    if at_raw.get('action', 'HOLD') != 'HOLD' or at_raw.get('confidence', 0) > 0:
+                        at_conf = at_raw.get('confidence', 0)
+                        at_act = at_raw.get('action', 'HOLD')
+                        # Map to nn_result format for downstream compatibility
+                        at_result = {
+                            'signal': at_act,
+                            'confidence': 'HIGH' if at_conf > 0.70 else 'MEDIUM' if at_conf > 0.55 else 'LOW',
+                            'votes': {'autotrainer': at_act},
+                            'avg_confidence': at_conf,
+                            'probs': {'autotrainer': {
+                                'BUY': at_conf if at_act == 'BUY' else (1 - at_conf) / 2,
+                                'SELL': at_conf if at_act == 'SELL' else (1 - at_conf) / 2,
+                                'HOLD': at_conf if at_act == 'HOLD' else (1 - at_conf) / 2,
+                                'confidence': at_conf,
+                            }},
+                            'regime': at_raw.get('regime_name', 'UNKNOWN'),
+                            'engine': 'autotrainer',
+                        }
+                except Exception:
+                    at_result = None
+
+            # SECONDARY: Old NeuralEnsemble (3 A2C models)
+            old_nn_result = neural.predict(nn_feat) if nn_feat is not None else None
+
+            # COMBINE: AutoTrainer takes priority, ensemble is fallback
+            if at_result is not None and old_nn_result is not None:
+                # Both available — combine votes
+                at_act = at_result['signal']
+                nn_act = old_nn_result['signal'].replace('STRONG ', '')
+                at_c = at_result['avg_confidence']
+                nn_c = old_nn_result['avg_confidence']
+
+                combined_votes = dict(old_nn_result.get('votes', {}))
+                combined_votes['autotrainer'] = at_act
+
+                if at_act == nn_act:
+                    # Agreement: boost confidence
+                    signal = at_act
+                    avg_nn_conf = min(at_c * 0.6 + nn_c * 0.4 + 0.08, 0.99)
+                    conf = 'HIGH' if avg_nn_conf > 0.70 else 'MEDIUM' if avg_nn_conf > 0.55 else 'LOW'
+                elif at_act != 'HOLD' and nn_act == 'HOLD':
+                    # Only AT has signal — use it
+                    signal = at_act
+                    avg_nn_conf = at_c * 0.85
+                    conf = at_result['confidence']
+                elif nn_act != 'HOLD' and at_act == 'HOLD':
+                    # Only ensemble has signal — use it but lower confidence
+                    signal = old_nn_result['signal']
+                    avg_nn_conf = nn_c * 0.7
+                    conf = 'MEDIUM' if old_nn_result['confidence'] == 'HIGH' else 'LOW'
+                else:
+                    # Disagreement (BUY vs SELL) — safer to HOLD
+                    signal = 'HOLD'
+                    avg_nn_conf = 0.3
+                    conf = 'LOW'
+                votes = combined_votes
+                nn_result = at_result  # for drift monitor
+            elif at_result is not None:
+                signal = at_result['signal']
+                conf = at_result['confidence']
+                votes = at_result['votes']
+                avg_nn_conf = at_result['avg_confidence']
+                nn_result = at_result
+            elif old_nn_result is not None:
+                nn_result = old_nn_result
                 signal = nn_result['signal']
                 conf = nn_result['confidence']
                 votes = nn_result['votes']
@@ -2589,17 +2705,20 @@ def main():
     blocked = [r for r in results if r['blocked']]
 
     # Signal table
-    nn_tag = "🧠" if neural.available else "📏"
-    print(f"\n  {nn_tag} Signal Source: {'Neural Net Ensemble' if neural.available else 'Rule-Based Fallback'}")
-    print(f"\n  {'Stock':12s} {'Price':>9s} {'Chg':>7s} {'Signal':>12s} {'Conf':>6s} {'Macro':>5s} {'Kelly':>6s}  {'Mom':>5s} {'MR':>5s} {'RA':>5s}")
-    print("  " + "-" * 85)
+    nn_tag = "🧠" if neural.available or at_engine else "📏"
+    src = "AutoTrainer PPO+FiLM + Ensemble" if at_engine else ("Neural Net Ensemble" if neural.available else "Rule-Based Fallback")
+    print(f"\n  {nn_tag} Signal Source: {src}")
+    at_col = "  {'AT':>4s}" if at_engine else ""
+    print(f"\n  {'Stock':12s} {'Price':>9s} {'Chg':>7s} {'Signal':>12s} {'Conf':>6s} {'Macro':>5s} {'Kelly':>6s}  {'Mom':>5s} {'MR':>5s} {'RA':>5s}" + (f"  {'AT':>4s}" if at_engine else ""))
+    print("  " + "-" * (85 + (6 if at_engine else 0)))
     for r in results:
         mf = f"{r['macro_mult']:.2f}" if r['macro_mult'] < 0.95 else " 1.0 "
         kf = f"{r['kelly']['pct']:.1f}%" if r['kelly']['pct'] > 0 else "  0  "
         bk = " ⛔" if r['blocked'] else ""
+        at_vote = f"  {r['votes'].get('autotrainer','—'):>4s}" if at_engine else ""
         print(f"  {r['symbol']:12s} {r['price']:>9.2f} {r['chg']:>+6.2f}% {r['signal']:>12s} {r['confidence']:>6s} {mf:>5s} {kf:>6s}  "
-              f"{r['votes'].get('momentum','?'):>5s} {r['votes'].get('mean_rev','?'):>5s} {r['votes'].get('risk_adj','?'):>5s}{bk}")
-    print("  " + "-" * 85)
+              f"{r['votes'].get('momentum','?'):>5s} {r['votes'].get('mean_rev','?'):>5s} {r['votes'].get('risk_adj','?'):>5s}{at_vote}{bk}")
+    print("  " + "-" * (85 + (6 if at_engine else 0)))
     print(f"  Total: {len(buys)} BUY  |  {len(results)-len(buys)-len(sells)} HOLD  |  {len(sells)} SELL")
     if blocked:
         fund_blocks = [r for r in blocked if 'FUND_BLOCK' in r.get('block_reason', '')]

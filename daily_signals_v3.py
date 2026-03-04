@@ -5,7 +5,7 @@
 ║  14-Gate AetherNEXUS Pipeline (ALL ORIGINAL MODULES)                   ║
 ║                                                                        ║
 ║  Gate 0:     Fundamental Pre-Screen                                    ║
-║  Gate 1-2:   CoreNexusV3 A2C + EnsembleEngine (3 models)             ║
+║  Gate 1-2:   AutoTrainer PPO+FiLM (primary) + CoreNexusV3 + Ensemble  ║
 ║  Gate 3:     RegimeDetector (HMM + DFA + multi-regime)                ║
 ║  Gate 4:     VolatilityEngine (GARCH + VRP + BSM)                     ║
 ║  Gate 5-7:   QuantFeatureExtractor + OrthogonalFeatureExtractor       ║
@@ -53,7 +53,7 @@ if os.path.isdir(_models_dir) and _models_dir not in sys.path:
 # IMPORTS FROM ORIGINAL MODULES (your real math)
 # ============================================================
 
-# Gate 1-2: A2C Neural Net + Ensemble
+# Gate 1-2: A2C Neural Net + Ensemble + AutoTrainer
 try:
     from core_nexus_v3 import CoreNexusV3
     HAS_CORE_NEXUS = True
@@ -69,6 +69,12 @@ try:
 except ImportError:
     HAS_ENSEMBLE = False
     print("  ⚠️ ensemble_engine.py not found — ensemble disabled")
+
+try:
+    from autotrainer_bridge import AutoTrainerSignalEngine
+    HAS_AUTOTRAINER = True
+except ImportError:
+    HAS_AUTOTRAINER = False
 
 # Gate 3: Regime Detection
 try:
@@ -731,6 +737,21 @@ def main():
         except Exception as e:
             print(f"  ⚠️ EnsembleEngine init failed: {e}")
 
+    # Gate 1-2 upgrade: AutoTrainer PPO+FiLM (primary when available)
+    at_engine = None
+    if HAS_AUTOTRAINER:
+        try:
+            at_engine = AutoTrainerSignalEngine()
+            if at_engine.model_loaded:
+                print(f"  ✅ AutoTrainer PPO+FiLM loaded (step={at_engine.model_step}, "
+                      f"sharpe={at_engine.model_sharpe:.2f}, date={at_engine.model_date})")
+            else:
+                at_engine = None
+                print("  ⚠️ AutoTrainer: no model found — using CoreNexus/Ensemble only")
+        except Exception as e:
+            at_engine = None
+            print(f"  ⚠️ AutoTrainer init failed: {e} — using CoreNexus/Ensemble only")
+
     # Gate 3: Regime (ORIGINAL 759-line HMM)
     if HAS_REGIME:
         regime_det = OriginalRegimeDetector()
@@ -1192,31 +1213,85 @@ def main():
             atr = compute_atr(df)
             stock_returns = np.diff(np.log(c))
 
-            # ── Gate 1-2: Neural Signal ──
+            # ── Gate 1-2: Neural Signal (AutoTrainer primary) ──
             nn_result = None; signal = 'HOLD'; conf = 'LOW'; votes = {}; avg_nn_conf = 0.5
+            at_result = None
 
-            # Try EnsembleEngine first (uses OrthogonalFeatureExtractor internally)
+            # PRIMARY: AutoTrainer PPO+FiLM (regime-aware)
+            if at_engine is not None:
+                try:
+                    at_raw = at_engine.generate_signal(c, v, symbol=sym)
+                    at_conf = at_raw.get('confidence', 0)
+                    at_act = at_raw.get('action', 'HOLD')
+                    at_result = {
+                        'action': at_act,
+                        'confidence': at_conf,
+                        'regime': at_raw.get('regime_name', 'UNKNOWN'),
+                        'engine': 'autotrainer',
+                    }
+                    votes['autotrainer'] = at_act
+                except Exception:
+                    at_result = None
+
+            # SECONDARY: EnsembleEngine (3 A2C models)
+            old_nn_result = None
             if ensemble is not None and nn_feat is not None:
                 try:
-                    nn_result = ensemble.generate_signal(nn_feat, symbol=sym)
-                    signal = nn_result.get('action', 'HOLD')
-                    # Map action names
-                    if signal == 'BUY': signal = 'BUY'
-                    elif signal == 'SELL': signal = 'SELL'
-                    else: signal = 'HOLD'
-                    avg_nn_conf = nn_result.get('confidence', 0.5)
-                    conf = 'HIGH' if avg_nn_conf > 0.7 else 'MEDIUM' if avg_nn_conf > 0.5 else 'LOW'
-                    votes = nn_result.get('ensemble_detail', {})
-                except: pass
+                    old_nn_result = ensemble.generate_signal(nn_feat, symbol=sym)
+                except Exception:
+                    old_nn_result = None
 
-            # Try CoreNexusV3 as primary if ensemble failed
-            if nn_result is None and core_nexus is not None:
+            # TERTIARY: CoreNexusV3
+            if old_nn_result is None and core_nexus is not None:
                 try:
-                    nn_result = core_nexus.generate_signal(c, v, symbol=sym)
-                    signal = nn_result.get('action', 'HOLD')
-                    avg_nn_conf = nn_result.get('confidence', 0.5)
-                    conf = 'HIGH' if avg_nn_conf > 0.7 else 'MEDIUM' if avg_nn_conf > 0.5 else 'LOW'
-                except: pass
+                    old_nn_result = core_nexus.generate_signal(c, v, symbol=sym)
+                except Exception:
+                    old_nn_result = None
+
+            # COMBINE: AutoTrainer takes priority
+            if at_result is not None and old_nn_result is not None:
+                at_act = at_result['action']
+                nn_act = old_nn_result.get('action', 'HOLD')
+                at_c = at_result['confidence']
+                nn_c = old_nn_result.get('confidence', 0.5)
+
+                # Merge votes
+                if old_nn_result.get('ensemble_detail'):
+                    votes.update(old_nn_result['ensemble_detail'])
+
+                if at_act == nn_act and at_act != 'HOLD':
+                    # Agreement: boost confidence
+                    signal = at_act
+                    avg_nn_conf = min(at_c * 0.6 + nn_c * 0.4 + 0.08, 0.99)
+                elif at_act != 'HOLD' and nn_act == 'HOLD':
+                    signal = at_act
+                    avg_nn_conf = at_c * 0.85
+                elif nn_act != 'HOLD' and at_act == 'HOLD':
+                    signal = nn_act
+                    avg_nn_conf = nn_c * 0.7
+                elif at_act != nn_act and at_act != 'HOLD' and nn_act != 'HOLD':
+                    # Disagreement (BUY vs SELL) — HOLD
+                    signal = 'HOLD'
+                    avg_nn_conf = 0.3
+                else:
+                    signal = 'HOLD'
+                    avg_nn_conf = max(at_c, nn_c) * 0.5
+                conf = 'HIGH' if avg_nn_conf > 0.7 else 'MEDIUM' if avg_nn_conf > 0.5 else 'LOW'
+                nn_result = at_result
+
+            elif at_result is not None:
+                signal = at_result['action']
+                avg_nn_conf = at_result['confidence']
+                conf = 'HIGH' if avg_nn_conf > 0.7 else 'MEDIUM' if avg_nn_conf > 0.5 else 'LOW'
+                nn_result = at_result
+
+            elif old_nn_result is not None:
+                nn_result = old_nn_result
+                signal = nn_result.get('action', 'HOLD')
+                avg_nn_conf = nn_result.get('confidence', 0.5)
+                conf = 'HIGH' if avg_nn_conf > 0.7 else 'MEDIUM' if avg_nn_conf > 0.5 else 'LOW'
+                if nn_result.get('ensemble_detail'):
+                    votes.update(nn_result['ensemble_detail'])
 
             # Fallback to rules
             if nn_result is None:
@@ -1226,8 +1301,9 @@ def main():
             rule_signal, rule_conf, rule_votes, rule_score = _rule_ensemble(features)
 
             # If NN says HOLD but rules have a signal, use rules
-            # (NN models have broken weights — 'network' key missing)
-            if signal == 'HOLD' and rule_signal != 'HOLD':
+            # ONLY when AutoTrainer is not loaded (old A2C models had broken weights)
+            # When AutoTrainer is active, trust its regime-aware HOLD signals
+            if at_engine is None and signal == 'HOLD' and rule_signal != 'HOLD':
                 signal = rule_signal
                 conf = rule_conf
                 avg_nn_conf = max(avg_nn_conf, rule_score)
@@ -1393,6 +1469,9 @@ def main():
                 'quant_features': quant_feat,
                 'has_ensemble': ensemble is not None,
                 'has_core_nexus': core_nexus is not None,
+                'has_autotrainer': at_engine is not None,
+                'at_signal': at_result.get('action', '—') if at_result else '—',
+                'at_regime': at_result.get('regime', '—') if at_result else '—',
                 'rule_signal': rule_signal, 'rule_score': rule_votes.get('rule', 0),
                 'greeks': stock_greeks,
                 'aether_drift': aether_drift_state,
@@ -1420,6 +1499,8 @@ def main():
     vix_val_final = vix_df['Close'].values.astype(float)[-1] if vix_df is not None else 0
     spot = nifty_df['Close'].values.astype(float)[-1] if nifty_df is not None else 0
     print(f"  📊 RESULTS: {len(buys)} BUY | {len(sells)} SELL | {len(holds)} HOLD | {len(blocked)} BLOCKED")
+    src = "AutoTrainer PPO+FiLM" if at_engine else ("CoreNexus + Ensemble" if (core_nexus or ensemble) else "Rule-Based")
+    print(f"  🧠 Signal Source: {src}")
     print(f"  NIFTY: {spot:.0f} | VIX: {vix_val_final:.1f} | Regime: {regime_result.get('regime','?')}")
     if news_report:
         print(f"  News: {news_report.get('severity_tier','?')} | Confidence: {news_report.get('confidence',0)}%")
@@ -1494,7 +1575,7 @@ def main():
     print("=" * 78)
     modules = [
         ("Gate 0", "Fundamental Pre-Screen", len(fund_scores) > 0),
-        ("Gate 1-2", "CoreNexusV3 + EnsembleEngine", HAS_CORE_NEXUS or HAS_ENSEMBLE),
+        ("Gate 1-2", "AutoTrainer PPO+FiLM + CoreNexus + Ensemble", at_engine is not None or HAS_CORE_NEXUS or HAS_ENSEMBLE),
         ("Gate 3", "RegimeDetector (HMM+DFA)", HAS_REGIME),
         ("Gate 4", "VolatilityEngine (GARCH+VRP+BSM)", HAS_VOL_ENGINE),
         ("Gate 5-7", "QuantFeatureExtractor + Orthogonal", HAS_QUANT and HAS_FEATURES_V2),

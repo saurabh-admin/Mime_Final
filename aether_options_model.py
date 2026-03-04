@@ -28,6 +28,13 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Optional
 import warnings, json
 
+# Optional: Event calendar for dividend + earnings awareness
+try:
+    from event_calendar import EventCalendar, DividendAnalyzer, batch_load_events
+    HAS_EVENTS = True
+except ImportError:
+    HAS_EVENTS = False
+
 warnings.filterwarnings("ignore")
 
 # ═══════════════════════════════════════════════════════════════
@@ -37,7 +44,7 @@ FNO_LOT_SIZE = {
     'RELIANCE':250,'HDFCBANK':550,'ICICIBANK':1375,'INFY':300,'SBIN':750,
     'BAJFINANCE':125,'AXISBANK':625,'LT':150,'TCS':175,'MARUTI':100,
     'HCLTECH':350,'TITAN':225,'HINDUNILVR':300,'ITC':1600,'BHARTIARTL':475,
-    'SUNPHARMA':350,'KOTAKBANK':400,'M&M':350,'TATAMOTORS':575,'WIPRO':1500,
+    'SUNPHARMA':350,'KOTAKBANK':400,'M&M':350,'WIPRO':1500,
     'TATASTEEL':1675,'ONGC':3850,'NTPC':2875,'POWERGRID':2700,'ADANIPORTS':500,
     'CIPLA':650,'DRREDDY':125,'COALINDIA':2100,'DIVISLAB':150,'JSWSTEEL':675,
     'BPCL':1800,'HINDALCO':1400,'HEROMOTOCO':150,'EICHERMOT':150,'BRITANNIA':100,
@@ -700,6 +707,8 @@ class AetherOptionsTrader:
         self.portfolio = PortfolioGreeks()
         self.margin_est = MarginEstimator()
         self.fii_flow = 0.0; self.dii_flow = 0.0
+        self.event_cal = EventCalendar() if HAS_EVENTS else None
+        self.div_profiles: Dict[str, 'DividendProfile'] = {}
 
     def set_flows(self, fii, dii): self.fii_flow=fii; self.dii_flow=dii
 
@@ -723,37 +732,63 @@ class AetherOptionsTrader:
 
         # Scan
         candidates = []
+        scan_errors = 0
         for sym, lot in FNO_LOT_SIZE.items():
             if sym in ('NIFTY','BANKNIFTY','FINNIFTY'): continue
-            df = stock_data.get(sym+'.NS')
+            yf_sym = sym + '.NS'
+            df = stock_data.get(yf_sym)
             if df is None or len(df)<30: continue
-            px = float(df['Close'].values[-1])
-            if px <= 0: continue
-            avg_vol = float(np.mean(df['Volume'].values[-20:])) if 'Volume' in df.columns else 0
-            to_cr = avg_vol*px/1e7
-            if to_cr < min_turnover_cr: continue
-            p20 = float(df['Close'].values[-21]) if len(df)>21 else px
-            mom = (px-p20)/p20 if p20>0 else 0
-            cl = df['Close'].values.astype(float)
-            rv = self.iv_surface.realized_vol_multi(cl)
-            stk_sig = rv.get('rv_20d', vix)/100
-            # IV rank — prefer VIX-beta proxy (captures IV premium), fallback to RV-based
-            if vix_history is not None and len(vix_history) > 60 and len(cl) > 60:
-                ivr = self.iv_surface.vix_beta_iv_rank(cl, vix_history, vix)
-            elif len(cl)>60:
-                lr = np.diff(np.log(cl))
-                rvs = [np.std(lr[i-20:i])*np.sqrt(252)*100 for i in range(20,len(lr))]
-                ivr = self.iv_surface.iv_rank(stk_sig*100, np.array(rvs))
-            else: ivr = {'iv_rank':50.0}
-            # RSI
-            d = np.diff(cl[-15:])
-            g = np.mean(d[d>0]) if np.any(d>0) else 0
-            l = abs(np.mean(d[d<0])) if np.any(d<0) else 0.001
-            rsi = 100-100/(1+g/l)
-            eq_sig = sig_map.get(sym,{}).get('signal','HOLD')
-            candidates.append({'symbol':sym,'price':px,'lot':lot,'turnover_cr':round(to_cr),
-                               'momentum':mom,'rsi':round(rsi,1),'sigma':stk_sig,
-                               'iv_rank':ivr['iv_rank'],'eq_signal':eq_sig,'rv':rv})
+            try:
+                px = float(df['Close'].values.flatten()[-1])
+                if px <= 0: continue
+                avg_vol = float(np.mean(df['Volume'].values.flatten()[-20:])) if 'Volume' in df.columns else 0
+                to_cr = avg_vol*px/1e7
+                if to_cr < min_turnover_cr: continue
+                p20 = float(df['Close'].values.flatten()[-21]) if len(df)>21 else px
+                mom = (px-p20)/p20 if p20>0 else 0
+                cl = df['Close'].values.flatten().astype(float)
+                rv = self.iv_surface.realized_vol_multi(cl)
+                stk_sig = rv.get('rv_20d', vix)/100
+                # IV rank — prefer VIX-beta proxy (captures IV premium), fallback to RV-based
+                if vix_history is not None and len(vix_history) > 60 and len(cl) > 60:
+                    ivr = self.iv_surface.vix_beta_iv_rank(cl, vix_history, vix)
+                elif len(cl)>60:
+                    lr = np.diff(np.log(cl))
+                    rvs = [np.std(lr[i-20:i])*np.sqrt(252)*100 for i in range(20,len(lr))]
+                    ivr = self.iv_surface.iv_rank(stk_sig*100, np.array(rvs))
+                else: ivr = {'iv_rank':50.0}
+                # RSI
+                d = np.diff(cl[-15:])
+                g = np.mean(d[d>0]) if np.any(d>0) else 0
+                l = abs(np.mean(d[d<0])) if np.any(d<0) else 0.001
+                rsi = 100-100/(1+g/l)
+                eq_sig = sig_map.get(sym,{}).get('signal','HOLD')
+                # Dividend BSM adjustment: if ex-date within option expiry, reduce spot
+                bsm_adj = 0.0
+                div_health = 50.0
+                if self.event_cal and HAS_EVENTS:
+                    try:
+                        import yfinance as yf
+                        ticker = yf.Ticker(yf_sym)
+                        dp = DividendAnalyzer.analyze(sym, ticker.dividends, ticker.info, self.r)
+                        self.div_profiles[sym] = dp
+                        bsm_adj = dp.bsm_adjustment
+                        div_health = dp.health_score
+                        self.event_cal.load_stock_events(sym, ticker)
+                    except Exception:
+                        pass
+                adj_price = px - bsm_adj  # BSM-adjusted spot
+                candidates.append({'symbol':sym,'price':px,'adj_price':round(adj_price,2),
+                                   'bsm_div_adj':round(bsm_adj,2),'div_health':div_health,
+                                   'lot':lot,'turnover_cr':round(to_cr),
+                                   'momentum':mom,'rsi':round(rsi,1),'sigma':stk_sig,
+                                   'iv_rank':ivr['iv_rank'],'eq_signal':eq_sig,'rv':rv})
+            except Exception:
+                scan_errors += 1
+                continue
+
+        if scan_errors > 0:
+            print(f"  ⚠️ {scan_errors} stocks skipped (data errors)")
 
         high_mom = [c for c in candidates if abs(c['momentum'])>min_momentum]
         if len(high_mom)<5:
@@ -764,8 +799,10 @@ class AetherOptionsTrader:
         liquidity_gate = LiquidityGate()
         liq_rejected = 0
         for c in sorted(high_mom, key=lambda x:abs(x['momentum']), reverse=True)[:top_n]:
+            # Use dividend-adjusted spot for BSM pricing
+            strat_price = c.get('adj_price', c['price'])
             strs = self.strategy_engine.generate_strategies(
-                c['symbol'],c['price'],c['sigma'],Tw,Tm,c['eq_signal'],
+                c['symbol'],strat_price,c['sigma'],Tw,Tm,c['eq_signal'],
                 c['momentum'],c['rsi'],c['iv_rank'],regime,vrp,c['lot'],self.account_size)
             passed_strs = []
             for s in strs:
@@ -785,6 +822,22 @@ class AetherOptionsTrader:
                     s.score = max(0, s.score - liq['spread_pct'] * 0.5)  # penalize wide spreads
                 passed_strs.append(s)
             all_strats.extend(passed_strs[:3])
+
+        # ── Event Calendar: adjust scores for earnings/dividends/RBI ──
+        event_adjustments = 0
+        event_summary = {}
+        if self.event_cal and HAS_EVENTS:
+            for s in all_strats:
+                prox = self.event_cal.event_proximity_score(s.symbol)
+                if prox['score'] > 0:
+                    old_score = s.score
+                    s.score = self.event_cal.adjust_strategy_score(
+                        s.score, s.strategy_type, s.symbol, prox)
+                    if s.score != old_score:
+                        event_adjustments += 1
+                    if s.symbol not in event_summary and prox.get('nearest_event'):
+                        event_summary[s.symbol] = prox
+
         all_strats.sort(key=lambda x:x.score, reverse=True)
 
         self.portfolio.clear()
@@ -794,6 +847,7 @@ class AetherOptionsTrader:
                 'timestamp':datetime.now().strftime('%Y-%m-%d %H:%M IST'),
                 'macro':macro,'scanned':len(candidates),'filtered':len(high_mom),
                 'strategies_generated':len(all_strats),'liq_rejected':liq_rejected,
+                'event_adjustments':event_adjustments,'events':event_summary,
                 'dte_weekly':dte_w,'dte_monthly':dte_m,
                 'top_strategies':all_strats[:20],
                 'portfolio_greeks':self.portfolio.aggregate(),
@@ -811,6 +865,20 @@ class AetherOptionsTrader:
         print(f"\n  📅 Weekly {result['dte_weekly']}d | Monthly {result['dte_monthly']}d")
         print(f"  📋 {result['scanned']} scanned → {result['filtered']} filtered → "
               f"{result['strategies_generated']} strategies")
+        if result.get('liq_rejected'):
+            print(f"     Liquidity rejected: {result['liq_rejected']}")
+        if result.get('event_adjustments'):
+            print(f"     Event-adjusted: {result['event_adjustments']} strategies")
+
+        # Event calendar
+        events = result.get('events', {})
+        if events:
+            print(f"\n  📅 UPCOMING EVENTS AFFECTING STRATEGIES:")
+            for sym, prox in events.items():
+                print(f"    {sym:12} {prox.get('nearest_event','')} "
+                      f"(iv={prox.get('iv_bias','?')})")
+                for r in prox.get('restrictions', []):
+                    print(f"      ⚠️ {r}")
 
         strats = result.get('top_strategies',[])
         if strats:
@@ -856,8 +924,8 @@ if __name__ == "__main__":
         trader.set_flows(fii=-972, dii=1667)
         nifty = yf.download('^NSEI', period='1y', progress=False)
         vix_d = yf.download('^INDIAVIX', period='1y', progress=False)
-        vix = float(vix_d['Close'].iloc[-1]) if len(vix_d)>0 else 15.0
-        vix_h = vix_d['Close'].values.flatten() if len(vix_d)>0 else np.array([15])
+        vix = float(vix_d['Close'].values.flatten()[-1]) if len(vix_d)>0 else 15.0
+        vix_h = vix_d['Close'].values.flatten().astype(float) if len(vix_d)>0 else np.array([15.0])
         nc = nifty['Close'].values.flatten()
         nmom = (nc[-1]-nc[-21])/nc[-21]
         syms = [s+'.NS' for s in list(FNO_LOT_SIZE.keys())[:20]

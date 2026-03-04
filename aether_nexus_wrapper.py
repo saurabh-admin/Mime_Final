@@ -43,6 +43,13 @@ from aether_options_model import (
     FNO_LOT_SIZE, LiquidityGate, _strike_step,
 )
 
+# Optional: Event calendar
+try:
+    from event_calendar import EventCalendar, DividendAnalyzer
+    HAS_EVENTS = True
+except ImportError:
+    HAS_EVENTS = False
+
 # ── Existing intelligence modules from models/ ──
 try:
     from models.volatility_engine import VolatilityEngine, VarianceRiskPremium
@@ -376,9 +383,264 @@ class AetherNEXUS:
     def set_flows(self, fii: float, dii: float):
         self.options.set_flows(fii, dii)
 
-    # ── Main Pipeline ───────────────────────────────────────
+    # ── Backward-Compatible Interface (for daily_signals_v3.py) ──
 
-    def generate_signal(
+    def generate_signal(self, index_or_data='NIFTY', *args, **kwargs):
+        """
+        Backward-compatible interface.
+        
+        Called as generate_signal("NIFTY"):
+            → Per-index signal (old v4.1 interface for daily_signals_v3.py)
+            → Returns: {signal, spot, reason, v4_modules, chain_snapshot, ...}
+        
+        Called as generate_signal(stock_data={...}, equity_signals=[...], vix=15):
+            → Full F&O universe scan (new v5.0 interface)
+            → Returns: {strategies, portfolio_greeks, gates, ...}
+        """
+        # Detect old vs new call pattern
+        if isinstance(index_or_data, str) and 'stock_data' not in kwargs:
+            return self._generate_index_signal(index_or_data)
+        elif isinstance(index_or_data, str) and 'stock_data' in kwargs:
+            # Called as generate_signal(stock_data=..., vix=...) — kwargs-only new interface
+            return self.generate_full_signal(**kwargs)
+        else:
+            # Called as generate_signal({stock_data_dict}, ...) — positional new interface
+            return self.generate_full_signal(index_or_data, *args, **kwargs)
+
+    def _generate_index_signal(self, index: str = 'NIFTY') -> dict:
+        """
+        Per-index signal compatible with daily_signals_v3.py Aether pipeline.
+        
+        Returns the old-format dict:
+        {signal, spot, reason, chain_snapshot, v4_modules, gates_passed, position, trade}
+        """
+        import yfinance as yf
+
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M IST")
+        result = {
+            'signal': 'HOLD',
+            'reason': '',
+            'spot': 0,
+            'version': self.VERSION,
+            'timestamp': timestamp,
+            'chain_snapshot': {},    # No NSE chain — BSM-only
+            'v4_modules': {},
+            'trade': {},
+            'position': {},
+            'gates_passed': 0,
+        }
+
+        try:
+            # Get prices from stored history or fetch
+            prices = self.price_history.get(index)
+            if prices is None or len(prices) < 30:
+                # Try to fetch
+                yf_sym = '^NSEI' if index == 'NIFTY' else ('^NSEBANK' if index == 'BANKNIFTY' else '^NSEI')
+                try:
+                    df = yf.download(yf_sym, period='1y', progress=False)
+                    if len(df) > 30:
+                        prices = df['Close'].values.flatten().astype(float)
+                        self.price_history[index] = prices
+                except Exception:
+                    pass
+
+            if prices is None or len(prices) < 30:
+                result['reason'] = f'Insufficient price data for {index}'
+                return result
+
+            spot = float(prices[-1])
+            result['spot'] = round(spot, 1)
+
+            # Get VIX
+            vix_data = self.price_history.get('VIX')
+            if vix_data is not None and len(vix_data) > 0:
+                vix = float(vix_data[-1])
+                vix_history = vix_data
+            else:
+                try:
+                    vix_df = yf.download('^INDIAVIX', period='1y', progress=False)
+                    if len(vix_df) > 0:
+                        vix = float(vix_df['Close'].values.flatten()[-1])
+                        vix_history = vix_df['Close'].values.flatten()
+                        self.price_history['VIX'] = vix_history
+                    else:
+                        vix = 15.0
+                        vix_history = np.array([15.0] * 30)
+                except Exception:
+                    vix = 15.0
+                    vix_history = np.array([15.0] * 30)
+
+            sigma = vix / 100
+            gates_passed = 0
+
+            # ── Gate 3: Regime Detection ──
+            regime_result = {'regime': 'UNKNOWN', 'risk_multiplier': 1.0}
+            if HAS_REGIME and self.regime_detector and len(prices) >= 60:
+                try:
+                    if not self._regime_fitted.get(index):
+                        self.regime_detector.fit(prices)
+                        self._regime_fitted[index] = True
+                    regime_result = self.regime_detector.detect(prices)
+                    gates_passed += 1
+                except Exception as e:
+                    regime_result['error'] = str(e)
+
+                # Drift monitoring on regime confidence
+                if self.drift_monitor:
+                    conf = regime_result.get('combined_confidence',
+                           regime_result.get('regime_stability', 50) / 100)
+                    self.drift_monitor.update('regime_conf', conf)
+                    if self.drift_monitor.check_drift('regime_conf'):
+                        try:
+                            self.regime_detector.fit(prices)
+                            self._regime_retrain_count += 1
+                            self.drift_monitor.reset_stream('regime_conf')
+                            regime_result = self.regime_detector.detect(prices)
+                            regime_result['auto_retrained'] = True
+                        except Exception:
+                            pass
+
+            result['v4_modules']['regime'] = regime_result
+            regime = regime_result.get('regime', 'UNKNOWN')
+
+            # ── Gate 4: Volatility / VRP ──
+            rv_20d = 0
+            if len(prices) > 21:
+                rv_20d = float(np.std(np.diff(np.log(prices[-22:]))) * np.sqrt(252) * 100)
+            vrp = vix - rv_20d
+
+            vol_result = {}
+            if HAS_VOL_ENGINE and self.vol_engine and len(prices) >= 30:
+                try:
+                    vol_result = self.vol_engine.full_analysis(
+                        spot=spot, prices_history=prices, atm_ce_iv=vix, atm_pe_iv=vix)
+                    vrp_data = vol_result.get('variance_risk_premium', {})
+                    vrp = vrp_data.get('vrp_conservative', vrp)
+                    gates_passed += 1
+
+                    if self.drift_monitor:
+                        garch_f = vol_result.get('garch', {}).get('avg_forecast_vol', 0)
+                        if garch_f > 0 and rv_20d > 0:
+                            self.drift_monitor.update('garch_error', abs(rv_20d - garch_f))
+                            if self.drift_monitor.check_drift('garch_error'):
+                                recent = prices[-120:] if len(prices) >= 120 else prices
+                                self.vol_engine.garch.fit_from_prices(recent)
+                                self._garch_refit_count += 1
+                                self.drift_monitor.reset_stream('garch_error')
+                except Exception:
+                    pass
+
+            result['v4_modules']['volatility'] = {
+                'vix': vix, 'rv_20d': round(rv_20d, 1), 'vrp': round(vrp, 1),
+                **vol_result,
+            }
+
+            # ── Gate 5: IV Surface ──
+            iv_rank = 50.0
+            if len(vix_history) > 30:
+                ivr = self.iv_surface.iv_rank(vix, vix_history)
+                iv_rank = ivr['iv_rank']
+            result['v4_modules']['iv'] = {'iv_rank': iv_rank}
+            gates_passed += 1
+
+            # ── Gate 6: Tail Risk ──
+            tail_result = {'risk_level': 'NORMAL', 'cvar_95': 0}
+            if HAS_TAIL and self.tail_risk and len(prices) >= 30:
+                try:
+                    returns = np.diff(np.log(prices))
+                    cvar_data = self.tail_risk.compute_cvar(returns)
+                    cvar = cvar_data.get('cvar', -0.02)
+                    tail_result = {
+                        'cvar_95': cvar,
+                        'risk_level': 'CRITICAL' if cvar < -0.05 else (
+                                      'ELEVATED' if cvar < -0.03 else 'NORMAL'),
+                    }
+                    gates_passed += 1
+                except Exception:
+                    pass
+            result['v4_modules']['tail_risk'] = tail_result
+
+            # ── Gate 11: Drift ──
+            drift_status = self._evaluate_drift()
+            result['v4_modules']['drift'] = drift_status
+            if drift_status['action'] == 'PASS':
+                gates_passed += 1
+
+            # ── Macro Score ──
+            mom = (prices[-1] - prices[-21]) / prices[-21] if len(prices) > 21 else 0
+            macro = self.macro_scorer.compute_score(
+                vix=vix, vix_history=vix_history, rv_20d=rv_20d,
+                momentum_nifty=mom, fii_net=self.options.fii_flow,
+                dii_net=self.options.dii_flow)
+            result['v4_modules']['macro'] = macro
+            gates_passed += 1
+
+            # ── Generate Index Signal ──
+            # Use macro bias + regime + VRP for directional call
+            lot_size = FNO_LOT_SIZE.get(index, 25)
+            step = _strike_step(spot)
+            atm = round(spot / step) * step
+
+            if tail_result['risk_level'] == 'CRITICAL':
+                result['signal'] = 'HOLD'
+                result['reason'] = f"CRITICAL tail risk (CVaR {tail_result['cvar_95']:.2%})"
+            elif drift_status['action'] == 'BLOCK':
+                result['signal'] = 'HOLD'
+                result['reason'] = f"Drift blocked: {drift_status.get('reason', '')}"
+            elif regime == 'CRISIS':
+                result['signal'] = 'HOLD'
+                result['reason'] = 'CRISIS regime — naked selling blocked'
+            elif macro['bias'] == 'BULLISH' and vrp > 0:
+                result['signal'] = 'SELL_PE'
+                result['reason'] = f"Bullish macro ({macro['score']:.0f}), VRP +{vrp:.1f}"
+                pe_k = BSMEngine.delta_strike(spot, 25/365, self.r, sigma, -0.15, 'PE')
+                pe_g = BSMEngine.greeks(spot, pe_k, 25/365, self.r, sigma, 'PE')
+                result['trade'] = {
+                    'option_type': 'PE', 'strike': pe_k,
+                    'premium': pe_g['price'], 'delta': pe_g['delta'],
+                    'theta': pe_g['theta'], 'action': 'SELL',
+                }
+                kelly = self.kelly.optimal_lots(
+                    'neutral_sell', self.account_size, pe_g['price'], lot_size,
+                    spot * lot_size * 0.15)
+                result['position'] = {'lots': kelly['lots'], 'qty': kelly['lots'] * lot_size}
+                gates_passed += 1
+            elif macro['bias'] == 'BEARISH' and vrp > 0:
+                result['signal'] = 'SELL_CE'
+                result['reason'] = f"Bearish macro ({macro['score']:.0f}), VRP +{vrp:.1f}"
+                ce_k = BSMEngine.delta_strike(spot, 25/365, self.r, sigma, 0.15, 'CE')
+                ce_g = BSMEngine.greeks(spot, ce_k, 25/365, self.r, sigma, 'CE')
+                result['trade'] = {
+                    'option_type': 'CE', 'strike': ce_k,
+                    'premium': ce_g['price'], 'delta': ce_g['delta'],
+                    'theta': ce_g['theta'], 'action': 'SELL',
+                }
+                kelly = self.kelly.optimal_lots(
+                    'neutral_sell', self.account_size, ce_g['price'], lot_size,
+                    spot * lot_size * 0.15)
+                result['position'] = {'lots': kelly['lots'], 'qty': kelly['lots'] * lot_size}
+                gates_passed += 1
+            else:
+                result['signal'] = 'HOLD'
+                result['reason'] = f"Neutral macro ({macro['score']:.0f}), no edge"
+
+            result['gates_passed'] = gates_passed
+
+            # Save drift state
+            self._save_drift_state()
+
+            return result
+
+        except Exception as e:
+            import traceback
+            result['signal'] = 'HOLD'
+            result['reason'] = f'Error: {e}'
+            result['traceback'] = traceback.format_exc()
+            return result
+
+    # ── Full F&O Universe Scan (new v5.0 interface) ──────────
+
+    def generate_full_signal(
         self,
         stock_data: Dict[str, 'pd.DataFrame'],
         equity_signals: List[dict],
@@ -637,6 +899,23 @@ class AetherNEXUS:
                 'liq_rejected': scan_result.get('liq_rejected', 0),
                 'allowed_types': allowed_types,
                 'scanned_stocks': scan_result.get('scanned', 0),
+            }
+
+            # ════════════════════════════════════════════
+            # GATE 7b: Event Calendar (earnings/div/RBI)
+            # ════════════════════════════════════════════
+            event_adjusted = scan_result.get('event_adjustments', 0)
+            event_info = scan_result.get('events', {})
+            event_restrictions = []
+            for sym, prox in event_info.items():
+                event_restrictions.extend(prox.get('restrictions', []))
+
+            result['gates']['G7b_events'] = {
+                'name': 'Event Calendar (earnings/div/RBI)',
+                'status': 'WARN' if event_restrictions else 'PASS',
+                'scores_adjusted': event_adjusted,
+                'events_flagged': len(event_info),
+                'restrictions': event_restrictions[:5],  # top 5
             }
 
             # ════════════════════════════════════════════
@@ -932,6 +1211,12 @@ class AetherNEXUS:
                 liq_rej = gate.get('liq_rejected', 0)
                 liq_str = f", {liq_rej} liq-rejected" if liq_rej > 0 else ""
                 extra = f" — {gate.get('generated', 0)} gen, {gate.get('regime_filtered', 0)} filtered{liq_str}"
+            elif key == 'G7b_events':
+                adj = gate.get('scores_adjusted', 0)
+                rest = gate.get('restrictions', [])
+                extra = f" — {adj} adjusted" if adj else " — clear"
+                if rest:
+                    extra += f", {len(rest)} restrictions"
             elif key == 'G9_kelly':
                 extra = f" — {gate.get('sized', 0)} sized ({gate.get('method', '')})"
             elif key == 'G10_margin':
@@ -940,6 +1225,14 @@ class AetherNEXUS:
                 extra = f" — {gate.get('reason', '')}"
 
             print(f"     {icon} {gate.get('name', key)}{extra}")
+
+        # Event restrictions (if any)
+        event_gate = gates.get('G7b_events', {})
+        restrictions = event_gate.get('restrictions', [])
+        if restrictions:
+            print(f"\n  📅 EVENT RESTRICTIONS:")
+            for r in restrictions[:5]:
+                print(f"     ⚠️ {r}")
 
         # Final signal
         sig = result.get('final_signal', 'HOLD')
@@ -1016,7 +1309,7 @@ if __name__ == "__main__":
         print("\n  Fetching NIFTY + VIX...")
         nifty = yf.download('^NSEI', period='1y', progress=False)
         vix_d = yf.download('^INDIAVIX', period='1y', progress=False)
-        vix = float(vix_d['Close'].iloc[-1]) if len(vix_d) > 0 else 15.0
+        vix = float(vix_d['Close'].values.flatten()[-1]) if len(vix_d) > 0 else 15.0
         vix_h = vix_d['Close'].values.flatten() if len(vix_d) > 0 else np.array([15])
         nc = nifty['Close'].values.flatten()
         nmom = (nc[-1] - nc[-21]) / nc[-21] if len(nc) > 21 else 0
