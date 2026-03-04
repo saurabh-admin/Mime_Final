@@ -1817,9 +1817,14 @@ def main():
             high_mom = sorted(liquid, key=lambda x: abs(x['momentum']), reverse=True)[:15]
             print(f"  Relaxed filter — showing top {len(high_mom)} by momentum")
 
-        # Split into BULLISH and BEARISH
-        bullish = sorted([c for c in high_mom if c['momentum'] > 0], key=lambda x: x['momentum'], reverse=True)
-        bearish = sorted([c for c in high_mom if c['momentum'] < 0], key=lambda x: x['momentum'])
+        # Split into BULLISH and BEARISH — ONLY stocks with pipeline BUY/SELL signals
+        bullish = sorted([c for c in high_mom if c['momentum'] > 0 and 'BUY' in c['signal']],
+                         key=lambda x: x['momentum'], reverse=True)
+        bearish = sorted([c for c in high_mom if c['momentum'] < 0 and 'SELL' in c['signal']],
+                         key=lambda x: x['momentum'])
+
+        # Premium selling: allowed even on HOLD stocks (non-directional strategy)
+        # but bullish/bearish directional trades require pipeline confirmation
 
         # ── BULLISH F&O TRADES (CE + Bull Spreads + Long Futures) ──
         if bullish:
@@ -1946,6 +1951,10 @@ def main():
                 print(f"        SL: {px*(1+0.015):.1f} (+1.5%) | Target: {px*(1-0.03):.1f} (-3%)")
 
         # ── PREMIUM SELLING (High VRP stocks) ──
+        if not bullish and not bearish:
+            print(f"\n  ⚠️ NO DIRECTIONAL F&O TRADES — Pipeline signals are all HOLD")
+            print(f"  Only premium selling (non-directional) shown below if VRP edge exists\n")
+
         if vrp_val > 1.5:
             # Stocks with low momentum = good for selling strangles
             range_bound = sorted([c for c in liquid if abs(c['momentum']) < 0.03],
