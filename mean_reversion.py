@@ -362,7 +362,7 @@ class MeanReversionScanner:
 
     def score_stock(self, df, vix=15.0, vix_history=None, regime='UNKNOWN',
                     sector='', symbol='', macro_mult=1.0,
-                    fundamental_score=None, sector_rel=None):
+                    fundamental_score=None, sector_rel=None, activity=None):
         if len(df) < 50:
             return {'symbol': symbol, 'score': 0, 'reasons': ['Insufficient data'],
                     'grade': 'D', 'trade': None, 'metrics': {}}
@@ -481,6 +481,29 @@ class MeanReversionScanner:
                 reasons.append(f"⚠️ Sector laggard: RSI {sector_rel['relative_rsi']:.0f} "
                                f"below sector median {sector_rel['sector_median_rsi']:.0f}")
 
+        # Institutional activity (from unusual activity scanner)
+        if activity:
+            act_score = activity.get('institutional_score', 0)
+            act_signal = activity.get('signal', 'NEUTRAL')
+            act_cmf = activity.get('accumulation', {}).get('chaikin_money_flow', 0)
+
+            if act_signal in ('STRONG_ACCUMULATION', 'ACCUMULATION') and act_score >= 35:
+                score += 12
+                reasons.append(f"🏦 INSTITUTIONAL ACCUMULATION (score {act_score:.0f}, "
+                               f"CMF {act_cmf:+.3f})")
+            elif act_signal == 'MILD_ACCUMULATION' and act_score >= 25:
+                score += 6
+                reasons.append(f"🏦 Mild inst. accumulation (score {act_score:.0f})")
+            elif act_signal == 'DISTRIBUTION':
+                score -= 10
+                reasons.append(f"⚠️ INSTITUTIONAL DISTRIBUTION (score {act_score:.0f})")
+
+            # Volume alert at oversold extreme = potential capitulation bottom
+            vol_ratio = activity.get('volume', {}).get('volume_ratio', 1.0)
+            if vol_ratio >= 3.0 and rsi14 < 15:
+                score += 5
+                reasons.append(f"Volume capitulation: {vol_ratio:.1f}× avg at RSI {rsi14:.0f}")
+
         # Bear trend kill switch
         if regime == 'BEAR_TREND':
             score = 0; reasons = ["❌ DISABLED — secular bear trend"]
@@ -498,7 +521,10 @@ class MeanReversionScanner:
 
         # ── Trade parameters ──
         trade = None
-        has_confirmation = obv['divergence'] or (candle['pattern'] is not None)
+        inst_confirmed = (activity and activity.get('signal', '') in
+                          ('STRONG_ACCUMULATION', 'ACCUMULATION', 'MILD_ACCUMULATION')
+                          and activity.get('institutional_score', 0) >= 25) if activity else False
+        has_confirmation = obv['divergence'] or (candle['pattern'] is not None) or inst_confirmed
 
         # Grade: A (80+), B (70+), C (60+), S (40-59 with confirmation), D (no trade)
         if score >= 80:
@@ -559,7 +585,9 @@ class MeanReversionScanner:
                 'chandelier_note': 'Stop trails: highest_high - 2×ATR (never lowers)'
                                    if grade == 'A' else None,
                 'speculative': grade == 'S',
-                'confirmation': 'OBV' if obv['divergence'] else candle['pattern'] if candle['pattern'] else None,
+                'confirmation': ('OBV' if obv['divergence'] else
+                                 candle['pattern'] if candle['pattern'] else
+                                 'INSTITUTIONAL' if inst_confirmed else None),
             }
 
             # Speculative: always half lots
@@ -684,7 +712,7 @@ class MeanReversionScanner:
 
     def score_overbought(self, df, vix=15.0, vix_history=None, regime='UNKNOWN',
                          sector='', symbol='', macro_mult=1.0,
-                         fundamental_score=None, sector_rel=None):
+                         fundamental_score=None, sector_rel=None, activity=None):
         """Score overbought reversion potential (0-100). Mirror of score_stock."""
         if len(df) < 50:
             return {'symbol': symbol, 'score': 0, 'direction': 'SHORT',
@@ -809,6 +837,20 @@ class MeanReversionScanner:
                 score -= 5
                 reasons.append(f"Sector leader — short risky (relative RSI {sector_rel['relative_rsi']:+.0f})")
 
+        # Institutional activity (for shorts: distribution confirms the short)
+        if activity:
+            act_score = activity.get('institutional_score', 0)
+            act_signal = activity.get('signal', 'NEUTRAL')
+
+            if act_signal == 'DISTRIBUTION' and act_score >= 30:
+                score += 10
+                reasons.append(f"🏦 INSTITUTIONAL DISTRIBUTION confirms short "
+                               f"(score {act_score:.0f})")
+            elif act_signal in ('STRONG_ACCUMULATION', 'ACCUMULATION'):
+                score -= 8
+                reasons.append(f"⚠️ Institutions BUYING — short dangerous "
+                               f"(act score {act_score:.0f})")
+
         # Bull trend kill switch — don't short in secular bull
         if regime == 'BULL_TREND':
             score = 0; reasons = ["❌ DISABLED — secular bull trend (don't short)"]
@@ -823,7 +865,9 @@ class MeanReversionScanner:
 
         # ── Trade parameters (SHORT side) ──
         trade = None
-        has_confirmation = obv['divergence'] or (candle['pattern'] is not None)
+        inst_confirmed = (activity and activity.get('signal', '') == 'DISTRIBUTION'
+                          and activity.get('institutional_score', 0) >= 30) if activity else False
+        has_confirmation = obv['divergence'] or (candle['pattern'] is not None) or inst_confirmed
 
         if score >= 80:
             grade = 'A'
@@ -876,7 +920,9 @@ class MeanReversionScanner:
                 'lowest_low': round(float(np.min(l[-3:])), 2) if grade == 'A' else None,
                 'chandelier_stop': round(float(np.min(l[-3:])) + 2.0 * atr, 2) if grade == 'A' else None,
                 'speculative': grade == 'S',
-                'confirmation': 'OBV' if obv['divergence'] else candle['pattern'] if candle['pattern'] else None,
+                'confirmation': ('OBV' if obv['divergence'] else
+                                 candle['pattern'] if candle['pattern'] else
+                                 'INSTITUTIONAL' if inst_confirmed else None),
             }
 
             if grade == 'S':
@@ -951,7 +997,7 @@ class MeanReversionScanner:
 
     def scan(self, stock_data, vix=15.0, regime='UNKNOWN', sector_map=None,
              fno_lot_sizes=None, macro_mult=1.0, vix_history=None,
-             sector_macro_mults=None, fundamental_scores=None):
+             sector_macro_mults=None, fundamental_scores=None, activity_data=None):
         oversold = []
         overbought = []
 
@@ -1000,10 +1046,18 @@ class MeanReversionScanner:
                 fund_sc = fundamental_scores.get(sc) if fundamental_scores else None
                 sect_rel = sector_rsi_map.get(sc)
 
+                # Look up institutional activity data
+                stock_activity = None
+                if activity_data:
+                    stocks_data = activity_data.get('stocks', {})
+                    stock_activity = (stocks_data.get(sym) or stocks_data.get(sc + '.NS')
+                                      or stocks_data.get(sc))
+
                 # ── Oversold (LONG bounce) ──
                 if rsi14 <= self.rsi_threshold:
                     result = self.score_stock(df, vix, vix_history, regime, sect, sc, sm,
-                                              fundamental_score=fund_sc, sector_rel=sect_rel)
+                                              fundamental_score=fund_sc, sector_rel=sect_rel,
+                                              activity=stock_activity)
                     result['direction'] = 'LONG'
                     _drift_check(result)
                     _add_fno(result)
@@ -1012,7 +1066,8 @@ class MeanReversionScanner:
                 # ── Overbought (SHORT reversion) ──
                 if rsi14 >= (100 - self.rsi_threshold):
                     result = self.score_overbought(df, vix, vix_history, regime, sect, sc, sm,
-                                                   fundamental_score=fund_sc, sector_rel=sect_rel)
+                                                   fundamental_score=fund_sc, sector_rel=sect_rel,
+                                                   activity=stock_activity)
                     _drift_check(result)
                     _add_fno(result)
                     overbought.append(result)

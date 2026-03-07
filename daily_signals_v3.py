@@ -1180,6 +1180,20 @@ def main():
         print("\n  ℹ️ Aether not available — equity pipeline uses standalone modules")
 
     # ============================================================
+    # UNUSUAL ACTIVITY SCANNER
+    # ============================================================
+    ua_report = None
+    try:
+        from unusual_activity_scanner import UnusualActivityScanner, get_stock_activity_score
+        ua_scanner = UnusualActivityScanner()
+        ua_report = ua_scanner.scan_all(list(stock_data.keys()), stock_data=stock_data, verbose=True)
+        print(f"  ✅ Activity Scanner: {len(ua_report.get('hot_stocks', []))} hot stocks detected")
+    except ImportError:
+        print("  ⬜ Activity Scanner: not available — install unusual_activity_scanner.py")
+    except Exception as e:
+        print(f"  ⚠️ Activity Scanner error: {e}")
+
+    # ============================================================
     # PER-STOCK PROCESSING — ALL 14 GATES
     # ============================================================
     print("\n" + "=" * 78)
@@ -1409,6 +1423,19 @@ def main():
             tail_factor = 0.5 if stock_tail['risk_level'] == 'CRITICAL' else 1.0
             combined_mult = max(0.10, macro_news_floor * regime_risk * tail_factor)
 
+            # ── Unusual Activity Scanner (institutional footprint) ──
+            activity_score = 0
+            activity_signal = 'NOT_SCANNED'
+            activity_adj = 1.0
+            if ua_report:
+                try:
+                    activity_score, activity_signal, activity_adj = get_stock_activity_score(
+                        ua_report, sym)
+                except Exception:
+                    pass
+            # Apply activity risk adjustment to combined_mult
+            combined_mult = max(0.10, combined_mult * activity_adj)
+
             # ── Apply Gate Blocks ──
             original_signal = signal
             block_reason = ''
@@ -1431,6 +1458,11 @@ def main():
                 if 'BUY' in signal and combined_mult < 0.50:
                     signal = 'HOLD'; conf = 'LOW'
                     block_reason = f"NEWS_{news_report['severity_tier']}"
+
+            # Unusual Activity: Block BUY if institutions are distributing
+            if activity_signal == 'DISTRIBUTION' and 'BUY' in signal:
+                signal = 'HOLD'; conf = 'LOW'
+                block_reason = f'INST_DISTRIBUTION(score={activity_score:.0f})'
 
             # ── AETHER: Drift gate — blocks ALL buys if AetherNEXUS detects model drift
             if aether_drift_state == 'BLOCK' and 'BUY' in signal:
@@ -1477,6 +1509,9 @@ def main():
                 'aether_drift': aether_drift_state,
                 'aether_pcr': aether_pcr,
                 'aether_max_pain': aether_max_pain,
+                'activity_score': activity_score,
+                'activity_signal': activity_signal,
+                'activity_adj': activity_adj,
             })
         except Exception as e:
             if len(results) == 0 and _err_count < 5:
@@ -1591,6 +1626,7 @@ def main():
         ("Aether", "AetherOptionsTrader v3.0 (NSE live)", HAS_AETHER_OPTIONS or (HAS_AETHER_NEXUS and aether_nexus is not None)),
         ("Aether", "GreeksCalculator (BSM)", HAS_GREEKS),
         ("Bounce", "Mean Reversion Scanner", len(bounce_trades) > 0 if bounce_trades else False),
+        ("Activity", "Unusual Activity Scanner", ua_report is not None),
     ]
     original_count = sum(1 for _, _, active in modules if active)
     for gate, name, active in modules:
@@ -1643,6 +1679,7 @@ def main():
             sector_map=mr_sectors, fno_lot_sizes=FNO_LOT_SIZE,
             macro_mult=mr_macro, vix_history=mr_vix_hist,
             fundamental_scores=mr_fund,
+            activity_data=ua_report,
         )
         mr_scanner.print_report(mr_candidates)
 
