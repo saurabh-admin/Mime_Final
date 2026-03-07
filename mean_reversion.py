@@ -249,10 +249,81 @@ class MeanReversionScanner:
                 'declining': dec}
 
     # ═══════════════════════════════════════════════════════════════
+    #  GAP DETECTION (prevent gap-and-go traps)
+    # ═══════════════════════════════════════════════════════════════
+
+    def _gap_check(self, o, h, l, c, atr):
+        """
+        Detect gap-down traps: stock gaps down on bad news and continues lower.
+
+        A genuine bounce candidate gaps down and HOLDS or recovers.
+        A gap-and-go trap gaps down and keeps sliding.
+
+        Returns:
+          gap_down_pct: size of the gap (negative = down)
+          gap_filled: whether price recovered above yesterday's low (gap fill)
+          gap_trap: True if large gap + no recovery (dangerous)
+          adjustment: score penalty (-10 to +5)
+        """
+        result = {'gap_down_pct': 0, 'gap_filled': False, 'gap_trap': False,
+                  'adjustment': 0, 'reason': ''}
+
+        if len(c) < 3 or atr <= 0:
+            return result
+
+        # Today's gap: open vs yesterday's close
+        gap = (o[-1] - c[-2]) / c[-2] * 100
+        gap_atr = (o[-1] - c[-2]) / atr  # Gap in ATR units
+
+        result['gap_down_pct'] = round(gap, 2)
+
+        if gap > -1.0:
+            # No significant gap-down
+            return result
+
+        # Large gap-down detected
+        # Check if gap was filled: did price recover above yesterday's low?
+        yesterdays_low = l[-2]
+        gap_filled = h[-1] > yesterdays_low
+
+        # Check 3-day gap pattern: multiple consecutive gap-downs = bad news driven
+        consecutive_gaps = 0
+        for i in range(-1, max(-4, -len(c)), -1):
+            if i - 1 >= -len(c) and o[i] < c[i-1] * 0.99:  # >1% gap down
+                consecutive_gaps += 1
+            else:
+                break
+
+        result['gap_filled'] = gap_filled
+        result['consecutive_gaps'] = consecutive_gaps
+
+        # Score adjustment
+        if gap_atr < -2.5 and not gap_filled:
+            # Huge gap (>2.5 ATR) with no recovery = news-driven repricing
+            result['gap_trap'] = True
+            result['adjustment'] = -10
+            result['reason'] = f"⚠️ GAP TRAP: {gap:.1f}% gap ({gap_atr:.1f}× ATR), unfilled"
+        elif gap_atr < -1.5 and not gap_filled and consecutive_gaps >= 2:
+            # Multiple gap-downs = structural selling
+            result['gap_trap'] = True
+            result['adjustment'] = -8
+            result['reason'] = f"⚠️ Multi-gap sell: {consecutive_gaps} consecutive gaps, unfilled"
+        elif gap_atr < -1.5 and gap_filled:
+            # Large gap but filled = strength, potential bounce
+            result['adjustment'] = 5
+            result['reason'] = f"Gap-fill strength: {gap:.1f}% gap recovered ✓"
+        elif gap < -3.0 and not gap_filled:
+            # Moderate gap, unfilled = caution
+            result['adjustment'] = -5
+            result['reason'] = f"Unfilled gap: {gap:.1f}% (watch for continuation)"
+
+        return result
+
+    # ═══════════════════════════════════════════════════════════════
     #  QUALITY GATE (prevent value traps)
     # ═══════════════════════════════════════════════════════════════
 
-    def _quality_gate(self, close, fundamental_score=None):
+    def _quality_gate(self, close, fundamental_score=None, sector_median_rsi=None):
         """
         Filter out value traps — stocks falling because the company is failing.
 
@@ -260,11 +331,23 @@ class MeanReversionScanner:
           1. Price vs 200d MA: if >30% below, likely structural decline
           2. Fundamental score: if available (Piotroski/Altman), flag distress
           3. 200d MA slope: if MA itself is falling, trend is down
+          4. Sector crash detection: if entire sector is oversold, reduce penalty
+             (being 30% below 200d MA when your whole sector crashed 25% is
+              a sector event, not a stock-specific value trap)
 
         Returns adjustment (-15 to +5) and reasons.
         """
         adj = 0
         reasons = []
+
+        # Sector crash scaling: if sector median RSI < 25, the whole sector is
+        # in distress → stock being below 200d MA is expected, not a value trap
+        # Scale: sector RSI 15 → 0.35x penalty, RSI 20 → 0.55x, RSI 25 → 0.75x, RSI 30+ → 1.0x
+        sector_crash_scale = 1.0
+        if sector_median_rsi is not None and sector_median_rsi < 30:
+            sector_crash_scale = max(0.3, sector_median_rsi / 40)
+            reasons.append(f"Sector crash: median RSI {sector_median_rsi:.0f} → "
+                           f"200d MA penalty ×{sector_crash_scale:.2f}")
 
         # 200d MA check
         if len(close) >= 200:
@@ -276,13 +359,19 @@ class MeanReversionScanner:
             ma200_rising = ma200 > ma200_prev
 
             if pct_below_200 < -30:
-                adj -= 15
-                reasons.append(f"⚠️ VALUE TRAP RISK: {pct_below_200:.0f}% below 200d MA")
+                raw_penalty = -15
+                adj += int(raw_penalty * sector_crash_scale)
+                reasons.append(f"{'⚠️ VALUE TRAP RISK' if sector_crash_scale > 0.7 else 'Sector-wide decline'}: "
+                               f"{pct_below_200:.0f}% below 200d MA "
+                               f"(penalty {raw_penalty}→{int(raw_penalty * sector_crash_scale)})")
             elif pct_below_200 < -20:
-                adj -= 8
-                reasons.append(f"Caution: {pct_below_200:.0f}% below 200d MA")
+                raw_penalty = -8
+                adj += int(raw_penalty * sector_crash_scale)
+                reasons.append(f"{pct_below_200:.0f}% below 200d MA "
+                               f"(penalty {raw_penalty}→{int(raw_penalty * sector_crash_scale)})")
             elif pct_below_200 < -10:
-                adj -= 3
+                raw_penalty = -3
+                adj += int(raw_penalty * sector_crash_scale)
                 reasons.append(f"{pct_below_200:.0f}% below 200d MA")
             elif pct_below_200 > 0 and ma200_rising:
                 adj += 5
@@ -465,7 +554,8 @@ class MeanReversionScanner:
         if rsi5 > 25 and rsi14 < 15: reasons.append(f"RSI(5)={rsi5:.1f} recovering")
 
         # Quality gate (value trap prevention)
-        qg = self._quality_gate(c, fundamental_score)
+        sect_med_rsi = sector_rel.get('sector_median_rsi') if sector_rel else None
+        qg = self._quality_gate(c, fundamental_score, sector_median_rsi=sect_med_rsi)
         score += qg['adjustment']
         reasons.extend(qg['reasons'])
 
@@ -503,6 +593,12 @@ class MeanReversionScanner:
             if vol_ratio >= 3.0 and rsi14 < 15:
                 score += 5
                 reasons.append(f"Volume capitulation: {vol_ratio:.1f}× avg at RSI {rsi14:.0f}")
+
+        # Gap-down trap detection
+        gap = self._gap_check(o, h, l, c, atr)
+        if gap['adjustment'] != 0:
+            score += gap['adjustment']
+            reasons.append(gap['reason'])
 
         # Bear trend kill switch
         if regime == 'BEAR_TREND':
@@ -993,6 +1089,33 @@ class MeanReversionScanner:
 
         return selected
 
+    def _filter_sector_cap(self, candidates, max_per_sector=2):
+        """
+        Hard cap on stocks per sector in actionable trades.
+        Prevents buying 5 IT stocks at once even if all are oversold.
+        Candidates must be pre-sorted by score (highest first).
+        """
+        if not candidates:
+            return candidates
+
+        sector_counts = {}
+        selected = []
+
+        for c in candidates:
+            sector = c.get('sector', '')
+            if not sector:
+                selected.append(c)
+                continue
+
+            count = sector_counts.get(sector, 0)
+            if count < max_per_sector:
+                selected.append(c)
+                sector_counts[sector] = count + 1
+            else:
+                c['rejected_reason'] = f"Sector cap: {sector} already has {max_per_sector} trades"
+
+        return selected
+
     # ── Scan ──
 
     def scan(self, stock_data, vix=15.0, regime='UNKNOWN', sector_map=None,
@@ -1085,6 +1208,18 @@ class MeanReversionScanner:
         ob_spec = [c for c in overbought if c['grade'] == 'S']
         if os_qual: os_qual = self._filter_correlated(os_qual, stock_data)
         if ob_qual: ob_qual = self._filter_correlated(ob_qual, stock_data)
+        if os_spec: os_spec = self._filter_correlated(os_spec, stock_data)
+        if ob_spec: ob_spec = self._filter_correlated(ob_spec, stock_data)
+
+        # Sector cap: max 2 stocks per sector across qualified + speculative
+        # Prevents buying 5 IT stocks at once even if all are oversold
+        max_per_sector = 2
+        os_combined = self._filter_sector_cap(os_qual + os_spec, max_per_sector)
+        os_qual = [c for c in os_combined if c['grade'] in ('A', 'B', 'C')]
+        os_spec = [c for c in os_combined if c['grade'] == 'S']
+        ob_combined = self._filter_sector_cap(ob_qual + ob_spec, max_per_sector)
+        ob_qual = [c for c in ob_combined if c['grade'] in ('A', 'B', 'C')]
+        ob_spec = [c for c in ob_combined if c['grade'] == 'S']
 
         os_mon = [c for c in oversold if c['grade'] == 'D' and c['score'] > 0]
         ob_mon = [c for c in overbought if c['grade'] == 'D' and c['score'] > 0]
