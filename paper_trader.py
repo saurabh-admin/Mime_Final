@@ -1,11 +1,16 @@
 """
 ╔══════════════════════════════════════════════════════════════╗
 ║  Paper Trader — 30-Day Live Validation Engine               ║
-║  MIME Trading System v4.0                                   ║
+║  MIME Trading System v8.0                                   ║
 ║                                                             ║
-║  Runs v4.0 A2C-Primary pipeline against live market data    ║
-║  with virtual capital. Tracks positions, P&L, and metrics   ║
-║  to validate backtest results before going live.            ║
+║  Consumes daily_signals_v3.py output (JSON) for signals.    ║
+║  Tracks virtual positions, P&L, bounce trades, and metrics  ║
+║  to validate the full 14-gate pipeline before going live.   ║
+║                                                             ║
+║  Usage:                                                     ║
+║    1. Run daily_signals_v3.py first (produces JSON)         ║
+║    2. Then run paper trader: python paper_trader.py --scan   ║
+║    3. Check status: python paper_check.py                   ║
 ╚══════════════════════════════════════════════════════════════╝
 """
 
@@ -57,7 +62,7 @@ SECTOR_MAP = {
     "DIVISLAB.NS": "PHARMA", "APOLLOHOSP.NS": "PHARMA",
     "HINDUNILVR.NS": "FMCG", "ITC.NS": "FMCG", "BRITANNIA.NS": "FMCG",
     "TATACONSUM.NS": "FMCG", "TRENT.NS": "FMCG",
-    "TATAMOTORS.NS": "AUTO", "MARUTI.NS": "AUTO", "M&M.NS": "AUTO",
+    "MARUTI.NS": "AUTO", "M&M.NS": "AUTO",
     "BAJAJ-AUTO.NS": "AUTO", "EICHERMOT.NS": "AUTO", "HEROMOTOCO.NS": "AUTO",
     "TATASTEEL.NS": "METALS", "JSWSTEEL.NS": "METALS", "HINDALCO.NS": "METALS",
     "LT.NS": "INFRA", "ULTRACEMCO.NS": "INFRA", "GRASIM.NS": "INFRA",
@@ -108,9 +113,8 @@ class PaperTrader:
             min_win_rate=RAMPUP_MIN_WIN_RATE,
         )
 
-        # Data + Signal engine (lazy loaded)
+        # Data fetcher (for price checks on exits)
         self.fetcher = DataFetcher()
-        self._signal_engine = None
 
         # Daily tracking
         self.daily_log: List[dict] = []
@@ -120,17 +124,39 @@ class PaperTrader:
         # Load saved state if exists
         self._load_state()
 
-    def _get_signal_engine(self):
-        """Lazy load signal engine to avoid circular imports at module level."""
-        if self._signal_engine is None:
-            try:
-                from drift_integration import DriftAwareCoreNexus
-                self._signal_engine = DriftAwareCoreNexus()
-                logger.info("Paper trader: DriftAwareCoreNexus loaded (v4.0 pipeline)")
-            except Exception as e:
-                logger.error(f"Paper trader: Failed to load signal engine: {e}")
-                raise
-        return self._signal_engine
+    def _load_v3_signals(self, signal_date: str = None) -> dict:
+        """
+        Load signals from daily_signals_v3.py JSON output.
+
+        Reads: daily_output/signals_YYYYMMDD_v3.json
+        Falls back to daily_signals_v2 JSON if v3 not found.
+
+        Returns dict with keys: buys, sells, bounce_trades, regime, vix, etc.
+        """
+        if not signal_date:
+            signal_date = datetime.now().strftime('%Y%m%d')
+
+        # Try v3 first, then v2
+        candidates = [
+            Path(f'daily_output/signals_{signal_date}_v3.json'),
+            Path(f'daily_output/signals_{signal_date}_v2.json'),
+        ]
+
+        for fpath in candidates:
+            if fpath.exists():
+                try:
+                    with open(fpath) as f:
+                        data = json.load(f)
+                    logger.info(f"Paper trader: Loaded signals from {fpath} "
+                                f"({len(data.get('buys', []))} buys, "
+                                f"{len(data.get('bounce_trades', []))} bounce trades)")
+                    return data
+                except Exception as e:
+                    logger.warning(f"Failed to parse {fpath}: {e}")
+
+        logger.warning(f"No signal file found for {signal_date}. "
+                        f"Run daily_signals_v3.py first!")
+        return {}
 
     # ── Lifecycle ────────────────────────────────────────────
 
@@ -223,43 +249,98 @@ class PaperTrader:
             self._save_state()
             return scan_result
 
-        # ── Step 3: Generate signals ─────────────────────────
-        engine = self._get_signal_engine()
+        # ── Step 3: Load signals from v3 pipeline output ─────
+        signals_data = self._load_v3_signals()
+        if not signals_data:
+            scan_result["errors"].append({"error": "No signal file found. Run daily_signals_v3.py first."})
+            self._log_daily(scan_result)
+            self._save_state()
+            return scan_result
+
         max_pos = self.rampup.current_max_positions
         available_slots = max_pos - len(self.positions)
 
         if available_slots <= 0:
-            scan_result["signals_filtered"] = len(NIFTY50_STOCKS)
+            scan_result["signals_filtered"] = len(signals_data.get('buys', []))
             scan_result["new_entries"] = []
             self._log_daily(scan_result)
             self._save_state()
             return scan_result
 
-        # Rank signals by confidence
+        # Collect candidates from pipeline BUY signals
         candidates = []
-        for symbol in NIFTY50_STOCKS:
-            if symbol in self.positions:
-                continue  # Already in a position
+        for buy in signals_data.get('buys', []):
+            sym = buy['symbol']
+            sym_ns = sym if sym.endswith('.NS') else sym + '.NS'
+            if sym_ns in self.positions or sym in self.positions:
+                continue
 
-            try:
-                df = self.fetcher.fetch(symbol, period="2y", interval="1d")
-                if df.empty or len(df) < 60:
-                    continue
+            candidates.append({
+                'symbol': sym_ns,
+                'source': 'PIPELINE',
+                'price': buy['price'],
+                'signal': buy['signal'],
+                'confidence': buy.get('kelly_pct', 2.0) / 5.0,  # Normalize kelly to 0-1 range
+                'kelly_pct': buy.get('kelly_pct', 0),
+                'kelly_amount': buy.get('kelly_amount', 0),
+                'combined_mult': buy.get('combined_mult', 1.0),
+                'sl': buy.get('sl', buy['price'] * 0.95),
+                'target1': buy.get('target1', buy['price'] * 1.05),
+                'sector': SECTOR_MAP.get(sym_ns, 'OTHER'),
+                'regime': buy.get('regime', 'UNKNOWN'),
+            })
 
-                prices = df["Close"].values
-                volumes = df["Volume"].values if "Volume" in df.columns else None
-                signal = engine.generate_signal(prices, volumes, symbol)
+        # Also collect bounce trades (speculative + full conviction)
+        for bt in signals_data.get('bounce_trades', []):
+            sym = bt['symbol']
+            sym_ns = sym if sym.endswith('.NS') else sym + '.NS'
+            direction = bt.get('direction', 'LONG')
+            if direction != 'LONG':
+                continue  # Paper trader is long-only for now
+            if sym_ns in self.positions or sym in self.positions:
+                continue
+            trade = bt.get('trade')
+            if not trade:
+                continue
 
-                if signal.get("action") in ("BUY", "LONG"):
-                    scan_result["signals_generated"] += 1
-                    candidates.append(signal)
+            is_speculative = bt.get('grade') == 'S'
+            candidates.append({
+                'symbol': sym_ns,
+                'source': 'BOUNCE_SPEC' if is_speculative else 'BOUNCE',
+                'price': trade['entry'],
+                'signal': 'BUY',
+                'confidence': bt['score'] / 100.0,
+                'kelly_pct': trade.get('risk_pct', 1.0),
+                'kelly_amount': 0,
+                'combined_mult': 0.5 if is_speculative else 1.0,
+                'sl': trade['stop_loss'],
+                'target1': trade.get('target_1', trade['entry'] * 1.03),
+                'sector': SECTOR_MAP.get(sym_ns, bt.get('sector', 'OTHER')),
+                'regime': 'BOUNCE',
+                'bounce_score': bt['score'],
+                'bounce_grade': bt['grade'],
+            })
 
-            except Exception as e:
-                scan_result["errors"].append({"symbol": symbol, "error": str(e)})
-                logger.warning(f"Paper scan error for {symbol}: {e}")
+        scan_result["signals_generated"] = len(candidates)
 
-        # Sort by confidence descending
-        candidates.sort(key=lambda s: s.get("confidence", 0), reverse=True)
+        # Handle SELL signals: close positions the pipeline says to sell
+        for sell_sym in signals_data.get('sells', []):
+            sell_ns = sell_sym if sell_sym.endswith('.NS') else sell_sym + '.NS'
+            if sell_ns in self.positions:
+                try:
+                    df = self.fetcher.fetch(sell_ns, period="5d", interval="1d")
+                    if not df.empty:
+                        exit_price = float(df["Close"].iloc[-1])
+                        slippage = exit_price * (self.slippage_bps / 10000)
+                        result = self._close_position(sell_ns, exit_price - slippage, "PIPELINE_SELL")
+                        if result:
+                            scan_result["exits"].append(result)
+                except Exception as e:
+                    logger.warning(f"Sell exit error for {sell_sym}: {e}")
+
+        # Sort: pipeline signals first (higher priority), then bounce
+        source_priority = {'PIPELINE': 0, 'BOUNCE': 1, 'BOUNCE_SPEC': 2}
+        candidates.sort(key=lambda s: (source_priority.get(s['source'], 9), -s['confidence']))
 
         # ── Step 4: Risk-filter and enter ────────────────────
         entries = []
@@ -267,8 +348,8 @@ class PaperTrader:
             if len(entries) >= available_slots:
                 break
 
-            symbol = sig.get("symbol", "")
-            sector = SECTOR_MAP.get(symbol, "OTHER")
+            symbol = sig["symbol"]
+            sector = sig["sector"]
 
             # Sector limit check
             current_sectors = {s: SECTOR_MAP.get(s, "OTHER") for s in self.positions}
@@ -304,10 +385,11 @@ class PaperTrader:
     # ── Position Management ──────────────────────────────────
 
     def _enter_position(self, signal: dict, dd_mult: float = 1.0) -> Optional[dict]:
-        """Create a virtual position from a signal."""
+        """Create a virtual position from a v3 pipeline signal or bounce trade."""
         symbol = signal.get("symbol", "")
-        price = signal.get("close", 0)
+        price = signal.get("price", 0)
         confidence = signal.get("confidence", 0)
+        source = signal.get("source", "PIPELINE")
 
         if price <= 0:
             return None
@@ -316,49 +398,56 @@ class PaperTrader:
         slippage = price * (self.slippage_bps / 10000)
         entry_price = price + slippage  # BUY fills higher
 
-        # Position sizing: risk-based (2% of capital per trade)
-        atr = signal.get("quant_features", {}).get("atr_14", price * 0.02)
-        if atr <= 0:
-            atr = price * 0.02
+        # Use pipeline-provided SL and target (not computed here)
+        stop_loss = signal.get("sl", entry_price * 0.95)
+        take_profit = signal.get("target1", entry_price * 1.05)
 
-        risk_per_share = atr * 2  # 2x ATR stop
-        risk_amount = self.capital * MAX_RISK_PER_TRADE * dd_mult
+        # Position sizing: risk-based
+        risk_per_share = max(entry_price - stop_loss, entry_price * 0.01)
+        combined_mult = signal.get("combined_mult", 1.0)
+        risk_amount = self.capital * MAX_RISK_PER_TRADE * dd_mult * combined_mult
         shares = max(1, int(risk_amount / risk_per_share))
         notional = shares * entry_price
 
-        # Cap notional at 10% of capital
-        max_notional = self.capital * 0.10
+        # Cap notional at 10% of capital (5% for speculative bounce)
+        max_notional_pct = 0.05 if source == 'BOUNCE_SPEC' else 0.10
+        max_notional = self.capital * max_notional_pct
         if notional > max_notional:
             shares = max(1, int(max_notional / entry_price))
             notional = shares * entry_price
 
-        stop_loss = entry_price - risk_per_share
-        take_profit = entry_price + (risk_per_share * 2)  # 2:1 R:R
+        # Max hold: pipeline signals 30 days, bounce trades 5 days
+        max_hold = 5 if 'BOUNCE' in source else 30
 
         position = {
             "symbol": symbol,
             "action": "BUY",
+            "source": source,
             "entry_price": round(entry_price, 2),
             "shares": shares,
             "notional": round(notional, 2),
             "stop_loss": round(stop_loss, 2),
             "take_profit": round(take_profit, 2),
             "confidence": round(confidence, 4),
-            "sector": SECTOR_MAP.get(symbol, "OTHER"),
+            "sector": signal.get("sector", SECTOR_MAP.get(symbol, "OTHER")),
+            "regime": signal.get("regime", "UNKNOWN"),
             "entry_date": datetime.now().strftime("%Y-%m-%d"),
             "entry_day": 0,
-            "max_hold_days": 30,
+            "max_hold_days": max_hold,
             "unrealized_pnl": 0.0,
             "current_price": round(entry_price, 2),
-            "filters_applied": signal.get("filters_applied", []),
+            "combined_mult": combined_mult,
             "dd_mult": dd_mult,
+            "bounce_score": signal.get("bounce_score"),
+            "bounce_grade": signal.get("bounce_grade"),
         }
 
         self.positions[symbol] = position
         self.risk.register_trade(symbol, "BUY", shares, entry_price)
 
+        source_tag = f"[{source}]" if source != 'PIPELINE' else ""
         logger.info(
-            f"PAPER ENTRY: {symbol} @ ₹{entry_price:,.2f} × {shares} "
+            f"PAPER ENTRY: {symbol} {source_tag} @ ₹{entry_price:,.2f} × {shares} "
             f"(SL: ₹{stop_loss:,.2f}, TP: ₹{take_profit:,.2f}, Conf: {confidence:.2%})"
         )
         return position
@@ -697,3 +786,72 @@ def get_paper_trader() -> PaperTrader:
     if _paper_trader is None:
         _paper_trader = PaperTrader()
     return _paper_trader
+
+
+# ── CLI ──────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import argparse
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s [%(name)s] %(levelname)s: %(message)s',
+    )
+
+    parser = argparse.ArgumentParser(description='MIME Paper Trader')
+    parser.add_argument('--start', action='store_true', help='Start paper trading')
+    parser.add_argument('--stop', action='store_true', help='Stop paper trading')
+    parser.add_argument('--scan', action='store_true', help='Run daily scan (reads v3 JSON)')
+    parser.add_argument('--status', action='store_true', help='Print current status')
+    parser.add_argument('--summary', action='store_true', help='Send Telegram summary')
+    parser.add_argument('--date', type=str, help='Signal date override (YYYYMMDD)')
+    args = parser.parse_args()
+
+    pt = get_paper_trader()
+
+    if args.start:
+        result = pt.start()
+        print(f"\n  {result['status']}: Capital ₹{result.get('capital', 0):,.0f}")
+
+    if args.scan:
+        if not pt.is_running:
+            pt.start()
+        result = pt.daily_scan()
+        entries = result.get('new_entries', [])
+        exits = result.get('exits', [])
+        print(f"\n  Daily Scan: {len(entries)} entries, {len(exits)} exits")
+        for e in entries:
+            src = e.get('source', 'PIPELINE')
+            print(f"    🟢 {e['symbol'].replace('.NS','')} [{src}] "
+                  f"@ ₹{e['entry_price']:,.2f} (SL: ₹{e['stop_loss']:,.2f})")
+        for x in exits:
+            emoji = "✅" if x['pnl'] > 0 else "❌"
+            print(f"    {emoji} {x['symbol'].replace('.NS','')} "
+                  f"₹{x['pnl']:+,.0f} ({x['exit_reason']})")
+
+    if args.status:
+        s = pt.status()
+        cap = s['capital']
+        perf = s['performance']
+        print(f"\n  {'=' * 50}")
+        print(f"  MIME Paper Trading — Day {s['days_running']}/{s['days_target']}")
+        print(f"  {'=' * 50}")
+        print(f"  Capital: ₹{cap['current']:,.0f} ({cap['total_return_pct']:+.1f}%)")
+        print(f"  Trades: {perf['total_trades']} | Win Rate: {perf['win_rate']:.1%}")
+        print(f"  Profit Factor: {perf['profit_factor']:.2f}")
+        print(f"  Open: {s['positions']['open']}/{s['positions']['max_allowed']}")
+        for p in s['positions']['details']:
+            emoji = "🟢" if p['unrealized_pnl'] >= 0 else "🔴"
+            src = p.get('source', 'PIPELINE')
+            print(f"    {emoji} {p['symbol'].replace('.NS',''):12s} [{src:12s}] "
+                  f"₹{p['unrealized_pnl']:+,.0f} (Day {p['entry_day']})")
+
+    if args.stop:
+        result = pt.stop()
+        print(f"\n  {result['status']}")
+
+    if args.summary:
+        pt.send_daily_summary()
+        print("  Telegram summary sent.")
+
+    if not any([args.start, args.stop, args.scan, args.status, args.summary]):
+        parser.print_help()

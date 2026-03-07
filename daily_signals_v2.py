@@ -111,7 +111,7 @@ NIFTY_NEXT50 = [
     'NMDC.NS', 'OBEROIRLTY.NS', 'OFSS.NS', 'PEL.NS',
     'PERSISTENT.NS', 'PIDILITIND.NS', 'PNB.NS', 'POLYCAB.NS',
     'RECLTD.NS', 'SBICARD.NS', 'SBILIFE.NS', 'SHREECEM.NS',
-    'SIEMENS.NS', 'TATACONSUM.NS', 'TATAPOWER.NS', 'TATAMOTORS.NS',
+    'SIEMENS.NS', 'TATACONSUM.NS', 'TATAPOWER.NS',
     'TORNTPHARM.NS', 'TRENT.NS', 'VEDL.NS', 'ZYDUSLIFE.NS',
 ]
 
@@ -146,7 +146,7 @@ FNO_LOT_SIZE = {
     'TITAN.NS': 175, 'ULTRACEMCO.NS': 100, 'ADANIENT.NS': 250, 'NESTLEIND.NS': 50,
     'M&M.NS': 350, 'BAJAJFINSV.NS': 500, 'DRREDDY.NS': 125, 'CIPLA.NS': 650,
     'APOLLOHOSP.NS': 125, 'TATASTEEL.NS': 5500, 'JSWSTEEL.NS': 900, 'ONGC.NS': 3850,
-    'COALINDIA.NS': 2100, 'TECHM.NS': 600, 'TATAMOTORS.NS': 1125, 'HINDALCO.NS': 1075,
+    'COALINDIA.NS': 2100, 'TECHM.NS': 600, 'HINDALCO.NS': 1075,
     'ADANIPORTS.NS': 500, 'GRASIM.NS': 250, 'BAJAJ-AUTO.NS': 75, 'HEROMOTOCO.NS': 150,
     'EICHERMOT.NS': 150, 'INDUSINDBK.NS': 500, 'VEDL.NS': 1550, 'DLF.NS': 825,
     'TRENT.NS': 100, 'TATACONSUM.NS': 675, 'BRITANNIA.NS': 100, 'PIDILITIND.NS': 250,
@@ -192,7 +192,7 @@ SECTORS = {
                'ADANIGREEN', 'PETRONET', 'IGL', 'MGL', 'IRFC', 'TORNTPOWER'],
     'Metals': ['TATASTEEL', 'JSWSTEEL', 'HINDALCO', 'VEDL', 'JINDALSTEL',
                'NMDC', 'SAIL', 'NATIONALUM'],
-    'Auto': ['MARUTI', 'M&M', 'TATAMOTORS', 'EICHERMOT', 'HEROMOTOCO',
+    'Auto': ['MARUTI', 'M&M', 'EICHERMOT', 'HEROMOTOCO',
              'MOTHERSON', 'TVSMOTOR', 'ESCORTS', 'BALKRISIND', 'EXIDEIND', 'BOSCHLTD'],
     'Pharma': ['SUNPHARMA', 'DRREDDY', 'CIPLA', 'APOLLOHOSP', 'LUPIN', 'TORNTPHARM',
                'MAXHEALTH', 'ZYDUSLIFE', 'BIOCON', 'DIVISLAB', 'AUROPHARMA',
@@ -2899,6 +2899,50 @@ def main():
     print(f"  Regime: {regime_result['regime']}  |  Tail: {tail_result['risk_level']}  |  Drift: {drift_report['action']}")
     print(f"  Account: ₹{ACCOUNT_SIZE:,.0f}  |  Max per trade: ₹{ACCOUNT_SIZE*0.03:,.0f} (3%)")
 
+    # ============================================================
+    # MEAN REVERSION SCANNER (oversold bounce + overbought reversal)
+    # ============================================================
+    bounce_trades = []
+    try:
+        from mean_reversion import MeanReversionScanner
+        mr_scanner = MeanReversionScanner()
+        mr_vix = vix_val_final if vix_val_final > 0 else 15.0
+        mr_regime = regime_result.get('regime', 'UNKNOWN')
+
+        # VIX history for slope calculation
+        mr_vix_hist = None
+        if vix_df is not None and len(vix_df) >= 5:
+            mr_vix_hist = list(vix_df['Close'].values.astype(float).flatten()[-5:])
+
+        # Sector map from results
+        mr_sectors = {r['symbol']: r.get('stock_sector', '') for r in results}
+
+        # Clean FNO lot dict (v2 uses .NS suffix, scanner expects clean)
+        mr_fno = {k.replace('.NS', ''): v for k, v in FNO_LOT_SIZE.items()}
+
+        # Avg macro mult
+        mr_macro = np.mean(all_m) if all_m else 1.0
+
+        # Fundamental scores for quality gate
+        mr_fund = {sym: info.get('score') for sym, info in fund_scores.items()
+                   if info.get('score') is not None}
+
+        mr_results = mr_scanner.scan(
+            stock_data, vix=mr_vix, regime=mr_regime,
+            sector_map=mr_sectors, fno_lot_sizes=mr_fno,
+            macro_mult=mr_macro, vix_history=mr_vix_hist,
+            fundamental_scores=mr_fund,
+        )
+        mr_scanner.print_report(mr_results)
+
+        os_trades = [c for c in mr_results.get('oversold', []) if c['grade'] in ('A', 'B', 'C', 'S')]
+        ob_trades = [c for c in mr_results.get('overbought', []) if c['grade'] in ('A', 'B', 'C', 'S')]
+        bounce_trades = os_trades + ob_trades
+    except ImportError:
+        print("\n  ⚠️ mean_reversion.py not found — bounce scanner disabled")
+    except Exception as e:
+        print(f"\n  ⚠️ Bounce scanner error: {e}")
+
     # --- Save ---
     os.makedirs('daily_output', exist_ok=True)
     ds = datetime.now().strftime('%Y%m%d')
@@ -2935,6 +2979,10 @@ def main():
         'sells': [r['symbol'] for r in sells],
         'blocked': [{'symbol': r['symbol'], 'reason': r.get('block_reason', '')} for r in blocked],
         'total_scanned': len(results),
+        'bounce_trades': [{'symbol': c['symbol'], 'score': c['score'], 'grade': c['grade'],
+                           'direction': c.get('direction', 'LONG'),
+                           'trade': c['trade'], 'metrics': c['metrics'], 'reasons': c['reasons']}
+                          for c in bounce_trades] if bounce_trades else [],
     }
     fname = f'daily_output/signals_{ds}_v2.json'
     with open(fname, 'w') as fo:

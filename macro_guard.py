@@ -353,11 +353,14 @@ class SectorGlobalContagionGate(Gate):
         weighted_returns = (returns.values * weights).sum(axis=1)
         weighted_series = pd.Series(weighted_returns, index=returns.index)
 
-        # Rolling Z-score
+        # Vol-normalized Z-score: divide returns by rolling realized vol
+        # This prevents high-vol regimes (2020, 2022) from inflating Z-scores
         window = self.config.rolling_window
-        rolling_mean = weighted_series.rolling(window).mean()
-        rolling_std = weighted_series.rolling(window).std()
-        z_score = (weighted_series.iloc[-1] - rolling_mean.iloc[-1]) / (rolling_std.iloc[-1] + 1e-9)
+        rolling_vol = weighted_series.rolling(window).std()
+        vol_norm_series = weighted_series / (rolling_vol + 1e-9)
+        rolling_mean = vol_norm_series.rolling(window).mean()
+        rolling_std = vol_norm_series.rolling(window).std()
+        z_score = (vol_norm_series.iloc[-1] - rolling_mean.iloc[-1]) / (rolling_std.iloc[-1] + 1e-9)
 
         context["global_proxy_z"] = round(float(z_score), 4)
         context["global_proxies_used"] = [t for t, _ in available_proxies]
@@ -396,9 +399,12 @@ class SectorDragGate(Gate):
         if len(returns) < window:
             return 1.0
 
-        rolling_mean = returns.rolling(window).mean()
-        rolling_std = returns.rolling(window).std()
-        z_score = (returns.iloc[-1] - rolling_mean.iloc[-1]) / (rolling_std.iloc[-1] + 1e-9)
+        # Vol-normalized Z-score (consistent with Gate 1)
+        rolling_vol = returns.rolling(window).std()
+        vol_norm = returns / (rolling_vol + 1e-9)
+        rolling_mean = vol_norm.rolling(window).mean()
+        rolling_std = vol_norm.rolling(window).std()
+        z_score = (vol_norm.iloc[-1] - rolling_mean.iloc[-1]) / (rolling_std.iloc[-1] + 1e-9)
 
         context["sector_z"] = round(float(z_score), 4)
 
@@ -553,9 +559,11 @@ class CrossSectorStressGate(Gate):
             if len(returns) < window:
                 continue
 
-            rolling_mean = returns.rolling(window).mean()
-            rolling_std = returns.rolling(window).std()
-            z = (returns.iloc[-1] - rolling_mean.iloc[-1]) / (rolling_std.iloc[-1] + 1e-9)
+            rolling_vol = returns.rolling(window).std()
+            vol_norm = returns / (rolling_vol + 1e-9)
+            rolling_mean = vol_norm.rolling(window).mean()
+            rolling_std = vol_norm.rolling(window).std()
+            z = (vol_norm.iloc[-1] - rolling_mean.iloc[-1]) / (rolling_std.iloc[-1] + 1e-9)
 
             if z < self.config.sector_z_moderate:
                 # Reverse lookup: which sectors use this ticker
@@ -605,9 +613,12 @@ class FIIFlowGate(Gate):
             if len(usdinr_returns) < window:
                 return 1.0
 
-            rolling_mean = usdinr_returns.rolling(window).mean()
-            rolling_std = usdinr_returns.rolling(window).std()
-            z = (usdinr_returns.iloc[-1] - rolling_mean.iloc[-1]) / (rolling_std.iloc[-1] + 1e-9)
+            # Vol-normalized Z-score (consistent with other gates)
+            rolling_vol = usdinr_returns.rolling(window).std()
+            vol_norm = usdinr_returns / (rolling_vol + 1e-9)
+            rolling_mean = vol_norm.rolling(window).mean()
+            rolling_std = vol_norm.rolling(window).std()
+            z = (vol_norm.iloc[-1] - rolling_mean.iloc[-1]) / (rolling_std.iloc[-1] + 1e-9)
 
             # NIFTY daily return
             nifty_ret = data[nifty_col].pct_change().iloc[-1]
@@ -730,6 +741,25 @@ class MacroGuard:
             existing_core = [t for t in core_tickers if t in data.columns]
             if existing_core:
                 data = data.dropna(subset=existing_core, how="any")
+
+            # Drop partial today bar (yfinance may return incomplete intraday data)
+            # CRITICAL: Use UTC, not local time — script may run from any timezone
+            # (e.g., Rotterdam CET ≠ NSE IST ≠ NYSE EST)
+            # yfinance daily bar timestamps are UTC-midnight-aligned
+            from datetime import timezone
+            utc_today = datetime.now(timezone.utc).date()
+            if len(data) > 2:
+                last_date = data.index[-1]
+                if hasattr(last_date, 'date'):
+                    last_date = last_date.date()
+                # Also check gap: if last two bars are same date = duplicate/partial
+                prev_date = data.index[-2]
+                if hasattr(prev_date, 'date'):
+                    prev_date = prev_date.date()
+
+                if last_date == utc_today or last_date == prev_date:
+                    data = data.iloc[:-1]
+                    self.logger.info(f"Dropped partial bar: {last_date} (UTC today: {utc_today})")
 
             self._cache = data
             self._last_fetch = now

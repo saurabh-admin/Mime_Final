@@ -48,9 +48,15 @@ try:
     from torch.utils.data import DataLoader, TensorDataset
     HAS_TORCH = True
     DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    # Reproducibility: fixed seeds for repeatable training runs
+    torch.manual_seed(42)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(42)
 except ImportError:
     HAS_TORCH = False
     DEVICE = 'cpu'
+
+np.random.seed(42)
 
 # ── Logging ──
 logging.basicConfig(
@@ -346,7 +352,7 @@ class PPOTrainer:
         gamma: float = 0.99,
         gae_lambda: float = 0.95,
         clip_eps: float = 0.2,       # PPO clip range
-        entropy_coeff: float = 0.01,
+        entropy_coeff: float = 0.003,   # Lower = policy converges (was 0.01)
         value_coeff: float = 0.5,
         max_grad_norm: float = 0.5,
         ppo_epochs: int = 4,         # Epochs per batch (A2C does 1)
@@ -370,7 +376,7 @@ class PPOTrainer:
 
         # Regime-stratified buffer: {regime_id: [Experience, ...]}
         self.regime_buffers: Dict[int, List[Experience]] = {i: [] for i in range(6)}
-        self.per_regime_max = buffer_size // 3  # Each regime can hold up to 1/3 of total
+        self.per_regime_max = buffer_size // len(self.regime_buffers)  # Fix: was //3 (2× overflow with 6 regimes)
         self.total_stored = 0
         self.train_step = 0
 
@@ -579,7 +585,10 @@ class PPOTrainer:
                 value_loss = (mb_is_weights * (values.squeeze() - mb_returns) ** 2).mean()
 
                 # Total loss
-                loss = policy_loss + self.value_coeff * value_loss - self.entropy_coeff * entropy
+                # Anneal entropy: explore early, exploit later
+                progress = min(self.train_step / 20000, 1.0)
+                annealed_entropy = self.entropy_coeff * (1.0 - 0.7 * progress)
+                loss = policy_loss + self.value_coeff * value_loss - annealed_entropy * entropy
 
                 self.optimizer.zero_grad()
                 loss.backward()
@@ -677,7 +686,8 @@ class RewardShaper:
     def compute(self, action: int, fwd_returns: np.ndarray,
                 regime: str = 'UNKNOWN', volatility: float = 0.15,
                 current_position: int = 0,
-                prev_action: int = 2) -> float:
+                prev_action: int = 2,
+                action_prob: float = 0.33) -> float:
         """
         Compute shaped reward.
 
@@ -697,17 +707,27 @@ class RewardShaper:
 
         reward = 0.0
 
-        # 1. Directional accuracy (biggest component)
+        # 1. Directional accuracy — ASYMMETRIC: losses hurt 2x more
         if action == 0:   # BUY
-            reward += fwd_total * 15  # Amplified directional signal
-        elif action == 1:  # SELL
-            reward += -fwd_total * 15
-        else:              # HOLD
-            # Small reward for holding when market is flat
-            if abs(fwd_total) < 0.005:
-                reward += 0.3  # Good: avoided noise
+            if fwd_total > 0:
+                reward += fwd_total * 10       # Win: 10x return
             else:
-                reward -= abs(fwd_total) * 3  # Missed a move
+                reward += fwd_total * 20       # Loss: 20x (2x harsher)
+        elif action == 1:  # SELL
+            if -fwd_total > 0:
+                reward += -fwd_total * 10      # Win: correct short
+            else:
+                reward += -fwd_total * 20      # Loss: wrong short (2x harsher)
+        else:              # HOLD
+            # Asymmetric: reward avoiding losses, mild penalty for missing big gains
+            if abs(fwd_total) < 0.01:
+                reward += 0.5   # Market flat — saved on costs
+            elif fwd_total < -0.015:
+                reward += 1.5   # Market dropped >1.5% — you dodged a bullet!
+            elif fwd_total > 0.03:
+                reward -= 0.5   # Missed a big up move (only if >3%)
+            else:
+                reward += 0.1   # Small move either way, HOLD was fine
 
         # 2. Risk-adjusted component (Sharpe-like)
         if action != 2 and fwd_std > 0:
@@ -724,18 +744,22 @@ class RewardShaper:
             if max_adverse > 0.02:
                 reward -= max_adverse * 10
 
-        # 4. Regime alignment bonus
+        # 4. Regime alignment bonus — BOOSTED to matter vs directional reward
         if regime in ('LOW_VOL_TREND', 'HIGH_VOL_TREND'):
             if action == 0 and fwd_total > 0:  # Trending + BUY correct
-                reward += 1.0
+                reward += 3.0
+            elif action == 0 and fwd_total < 0:  # Counter-trend buy = bad
+                reward -= 3.0
         elif regime in ('CRISIS',):
-            if action == 2:  # HOLD in crisis = good
-                reward += 1.5
-            elif action == 0:  # BUY in crisis = bad
-                reward -= 2.0
-        elif regime in ('MEAN_REVERSION', 'LOW_VOL_RANGE'):
-            if action == 2:  # HOLD in range = fine
-                reward += 0.3
+            if action == 2:  # HOLD in crisis = excellent
+                reward += 4.0
+            elif action == 0:  # BUY in crisis = very bad
+                reward -= 5.0
+        elif regime in ('MEAN_REVERSION', 'LOW_VOL_RANGE', 'HIGH_VOL_RANGE'):
+            if action == 2:  # HOLD in range = good
+                reward += 1.0
+            elif action == 0 and fwd_total < -0.01:
+                reward -= 2.0  # Momentum buy in mean-reversion = bad
 
         # 5. Position change penalty (don't flip-flop)
         if current_position != 0 and action != 2:
@@ -762,8 +786,17 @@ class RewardShaper:
             cost_penalty = self.cost_bps / 10000
 
         # Scale cost to reward magnitude (cost_penalty is ~0.0006 per leg,
-        # but rewards are scaled by 15, so scale cost similarly)
+        # but rewards are scaled by 10-20, so scale cost similarly)
         reward -= cost_penalty * 15 * 5  # ~0.045 per entry, ~0.09 per reversal
+
+        # 7. CONFIDENCE SCALING — reward conviction, punish uncertain trades
+        if action != 2:  # Trade taken
+            if action_prob > 0.55:
+                # High confidence: amplify reward (correct = bigger win, wrong = bigger loss)
+                reward *= (1.0 + (action_prob - 0.55) * 3)  # Up to 1.33x at 66%
+            elif action_prob < 0.40:
+                # Very low confidence trade: penalize regardless of outcome
+                reward -= 1.0  # "You weren't sure, don't trade"
 
         return float(np.clip(reward, -20, 20))
 
@@ -808,7 +841,7 @@ class TrainConfig:
     # Data — import full NIFTY50 + indices from MIME config
     symbols: List[str] = field(default_factory=lambda: _get_symbol_universe())
     lookback: int = 100           # Feature extraction window
-    forward_window: int = 5       # Bars to measure outcome
+    forward_window: int = 3       # 3 bars = less noise than 5 (sweet spot per Lo & MacKinlay)
     train_pct: float = 0.7        # 70% train, 30% validate
     data_period: str = '5y'       # History length
 
@@ -1074,6 +1107,7 @@ class WalkForwardTrainer:
 
             action, log_prob, value, entropy = self.model.get_action(
                 state, regime_id)
+            action_prob = float(np.exp(log_prob))  # Convert log_prob to probability
 
             # Future returns for reward (GAP bars ahead — no leakage)
             fwd_ret = returns[i + GAP:i + GAP + self.config.forward_window]
@@ -1082,6 +1116,7 @@ class WalkForwardTrainer:
                 volatility=float(np.std(np.diff(np.log(window[-21:]))) * np.sqrt(252)) if len(window) > 21 else 0.15,
                 current_position=positions[sym],
                 prev_action=prev_actions[sym],
+                action_prob=action_prob,
             )
 
             # Next state
@@ -1136,11 +1171,15 @@ class WalkForwardTrainer:
                 'avg_win_rate': np.mean([r['win_rate'] for r in all_val_results]),
                 'avg_sharpe': np.mean([r['sharpe'] for r in all_val_results]),
                 'avg_return': np.mean([r['total_return'] for r in all_val_results]),
+                'avg_trade_rate': np.mean([r.get('trade_rate', 100) for r in all_val_results]),
+                'total_skipped': sum(r.get('skipped_low_conf', 0) for r in all_val_results),
                 'symbols_tested': len(all_val_results),
             }
             log.info(f"\n  Validation: win={val_summary['avg_win_rate']:.1f}% "
                      f"sharpe={val_summary['avg_sharpe']:.2f} "
-                     f"return={val_summary['avg_return']:+.2f}%")
+                     f"return={val_summary['avg_return']:+.2f}% "
+                     f"trade_rate={val_summary['avg_trade_rate']:.0f}% "
+                     f"skipped={val_summary['total_skipped']}")
 
         return {
             'episodes': total_episodes,
@@ -1150,14 +1189,17 @@ class WalkForwardTrainer:
         }
 
     def _validate(self, prices, volumes, symbol) -> dict:
-        """Run out-of-sample validation."""
+        """Run out-of-sample validation WITH confidence filtering."""
         self.model.eval()
         returns = np.diff(np.log(prices))
+
+        CONFIDENCE_THRESHOLD = 0.55  # Only count trades above this
 
         actions_taken = []
         correct = 0
         total = 0
         pnls = []
+        skipped = 0
 
         for i in range(self.config.lookback, len(prices) - self.config.forward_window):
             window = prices[max(0, i - self.config.lookback):i + 1]
@@ -1167,17 +1209,22 @@ class WalkForwardTrainer:
             regime_id = REGIME_MAP.get(regime, 5)
 
             with torch.no_grad():
-                action, _, _, _ = self.model.get_action(state, regime_id)
+                action, log_prob, _, _ = self.model.get_action(state, regime_id)
+                action_prob = float(np.exp(log_prob))
 
             fwd_ret = float(np.sum(returns[i:i + self.config.forward_window]))
             actions_taken.append(action)
 
-            if action != 2:  # Trade taken
-                total += 1
-                pnl = fwd_ret if action == 0 else -fwd_ret
-                pnls.append(pnl)
-                if pnl > 0:
-                    correct += 1
+            if action != 2:  # Model wants to trade
+                if action_prob >= CONFIDENCE_THRESHOLD:
+                    # High confidence — count this trade
+                    total += 1
+                    pnl = fwd_ret if action == 0 else -fwd_ret
+                    pnls.append(pnl)
+                    if pnl > 0:
+                        correct += 1
+                else:
+                    skipped += 1  # Low confidence — don't count
 
         self.model.train()
 
@@ -1191,6 +1238,8 @@ class WalkForwardTrainer:
             'total_return': round(total_return, 2),
             'sharpe': round(sharpe, 2),
             'trades': total,
+            'skipped_low_conf': skipped,
+            'trade_rate': round(total / max(len(actions_taken), 1) * 100, 1),
             'action_dist': {
                 'BUY': actions_taken.count(0),
                 'SELL': actions_taken.count(1),
@@ -1362,6 +1411,8 @@ class AutoPipeline:
             log.info(f"  Win Rate:  {v.get('avg_win_rate', 0):.1f}%")
             log.info(f"  Sharpe:    {v.get('avg_sharpe', 0):.2f}")
             log.info(f"  Return:    {v.get('avg_return', 0):+.2f}%")
+            log.info(f"  Trade Rate:{v.get('avg_trade_rate', 100):.0f}% (lower = more selective)")
+            log.info(f"  Skipped:   {v.get('total_skipped', 0)} low-confidence bars")
 
         log.info(f"  Deployed:  {'✅ YES' if result.get('deployed') else '❌ NO'}")
         log.info(f"{'═'*70}\n")

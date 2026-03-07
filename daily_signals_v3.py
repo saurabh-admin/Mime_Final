@@ -240,7 +240,7 @@ NIFTY50 = [
     'CIPLA.NS', 'COALINDIA.NS', 'DIVISLAB.NS', 'DRREDDY.NS', 'EICHERMOT.NS',
     'GRASIM.NS', 'HDFCLIFE.NS', 'HEROMOTOCO.NS', 'HINDALCO.NS', 'ICICIPRULI.NS',
     'IOC.NS', 'JSWSTEEL.NS', 'LTIM.NS', 'SBILIFE.NS', 'SHRIRAMFIN.NS',
-    'TATACONSUM.NS', 'TATAMOTORS.NS', 'TATASTEEL.NS', 'TECHM.NS', 'TRENT.NS',
+    'TATACONSUM.NS', 'TATASTEEL.NS', 'TECHM.NS', 'TRENT.NS',
 ]
 
 NIFTY_NEXT50 = [
@@ -278,7 +278,7 @@ FNO_LOT_SIZE = {
     'SBIN': 750, 'BAJFINANCE': 125, 'AXISBANK': 625, 'LT': 150,
     'TCS': 175, 'MARUTI': 100, 'HCLTECH': 350, 'TITAN': 225,
     'HINDUNILVR': 300, 'ITC': 1600, 'BHARTIARTL': 475, 'SUNPHARMA': 350,
-    'KOTAKBANK': 400, 'M&M': 350, 'TATAMOTORS': 575, 'WIPRO': 1500,
+    'KOTAKBANK': 400, 'M&M': 350, 'WIPRO': 1500,
     'TATASTEEL': 1675, 'ONGC': 3850, 'NTPC': 2875, 'POWERGRID': 2700,
     'ADANIPORTS': 500, 'CIPLA': 650, 'DRREDDY': 125, 'COALINDIA': 2100,
     'DIVISLAB': 150, 'JSWSTEEL': 675, 'BPCL': 1800, 'HINDALCO': 1400,
@@ -331,7 +331,7 @@ SECTORS = {
     'FinServ': ['BAJFINANCE.NS','HDFCLIFE.NS','ICICIPRULI.NS','SBILIFE.NS','CHOLAFIN.NS','SHRIRAMFIN.NS','ICICIGI.NS','JIOFIN.NS','LICI.NS','MUTHOOTFIN.NS','MANAPPURAM.NS'],
     'Energy': ['RELIANCE.NS','ONGC.NS','BPCL.NS','IOC.NS','NTPC.NS','POWERGRID.NS','TATAPOWER.NS','COALINDIA.NS','NHPC.NS','ADANIGREEN.NS','ADANIPOWER.NS','PFC.NS','RECLTD.NS','PETRONET.NS'],
     'Metals': ['TATASTEEL.NS','JSWSTEEL.NS','HINDALCO.NS','VEDL.NS','SAIL.NS','COALINDIA.NS','NMDC.NS'],
-    'Auto': ['MARUTI.NS','M&M.NS','TATAMOTORS.NS','BAJAJ-AUTO.NS','EICHERMOT.NS','HEROMOTOCO.NS','TVSMOTOR.NS','ASHOKLEY.NS','ESCORTS.NS','MOTHERSON.NS'],
+    'Auto': ['MARUTI.NS','M&M.NS','BAJAJ-AUTO.NS','EICHERMOT.NS','HEROMOTOCO.NS','TVSMOTOR.NS','ASHOKLEY.NS','ESCORTS.NS','MOTHERSON.NS'],
     'Pharma': ['SUNPHARMA.NS','DRREDDY.NS','CIPLA.NS','DIVISLAB.NS','APOLLOHOSP.NS','BIOCON.NS','AUROPHARMA.NS','TORNTPHARM.NS','LALPATHLAB.NS','ALKEM.NS','GLENMARK.NS','MAXHEALTH.NS','ZYDUSLIFE.NS','MANKIND.NS'],
     'Consumer': ['HINDUNILVR.NS','ITC.NS','BRITANNIA.NS','TATACONSUM.NS','MARICO.NS','DABUR.NS','COLPAL.NS','GODREJCP.NS','JUBLFOOD.NS','TRENT.NS','ZOMATO.NS','PVRINOX.NS'],
     'Infra': ['LT.NS','ULTRACEMCO.NS','GRASIM.NS','ADANIENT.NS','ADANIPORTS.NS','DLF.NS','SIEMENS.NS','ABB.NS','CONCOR.NS','POLYCAB.NS','HAVELLS.NS','PIDILITIND.NS','AMBUJACEM.NS','OBEROIRLTY.NS','PRESTIGE.NS','LODHA.NS','GMRAIRPORT.NS','IRB.NS','CGPOWER.NS'],
@@ -1570,6 +1570,7 @@ def main():
             print(f"  ... and {len(results)-50} more stocks")
 
     # ── Module Summary ──
+    bounce_trades = []  # Initialized here, populated by bounce scanner below
     print("\n" + "=" * 78)
     print("  📦 MODULE STATUS")
     print("=" * 78)
@@ -1589,6 +1590,7 @@ def main():
         ("Aether", "AetherNEXUS v4.1 (options pipeline)", HAS_AETHER_NEXUS and aether_nexus is not None),
         ("Aether", "AetherOptionsTrader v3.0 (NSE live)", HAS_AETHER_OPTIONS or (HAS_AETHER_NEXUS and aether_nexus is not None)),
         ("Aether", "GreeksCalculator (BSM)", HAS_GREEKS),
+        ("Bounce", "Mean Reversion Scanner", len(bounce_trades) > 0 if bounce_trades else False),
     ]
     original_count = sum(1 for _, _, active in modules if active)
     for gate, name, active in modules:
@@ -1610,6 +1612,50 @@ def main():
     if news_report:
         print(f"  News: {news_report.get('severity_tier','NONE')} | "
               f"Channels: {', '.join(news_report.get('transmission_channels', {}).keys()) or 'none'}")
+
+    # ============================================================
+    # MEAN REVERSION BOUNCE SCANNER
+    # Detects extreme oversold stocks with high bounce probability
+    # ============================================================
+    try:
+        from mean_reversion import MeanReversionScanner
+        mr_scanner = MeanReversionScanner()
+        mr_vix = vix_val if vix_val > 0 else 15.0
+        mr_regime = regime_result.get('regime', 'UNKNOWN')
+
+        # Build VIX history for slope calculation
+        mr_vix_hist = None
+        if vix_df is not None and len(vix_df) >= 5:
+            mr_vix_hist = list(vix_df['Close'].values.astype(float).flatten()[-5:])
+
+        # Build sector map from results
+        mr_sectors = {r['symbol']: r.get('news_sector', '') for r in results}
+
+        # Get avg macro multiplier for position sizing
+        mr_macro = np.mean(all_m) if all_m else 1.0
+
+        # Build fundamental score map for quality gate
+        mr_fund = {sym: info.get('score') for sym, info in fund_scores.items()
+                   if info.get('score') is not None}
+
+        mr_candidates = mr_scanner.scan(
+            stock_data, vix=mr_vix, regime=mr_regime,
+            sector_map=mr_sectors, fno_lot_sizes=FNO_LOT_SIZE,
+            macro_mult=mr_macro, vix_history=mr_vix_hist,
+            fundamental_scores=mr_fund,
+        )
+        mr_scanner.print_report(mr_candidates)
+
+        # Collect all actionable trades (both sides) for JSON output
+        os_trades = [c for c in mr_candidates.get('oversold', []) if c['grade'] in ('A', 'B', 'C', 'S')]
+        ob_trades = [c for c in mr_candidates.get('overbought', []) if c['grade'] in ('A', 'B', 'C', 'S')]
+        bounce_trades = os_trades + ob_trades
+    except ImportError:
+        print("\n  ⚠️ mean_reversion.py not found — bounce scanner disabled")
+        bounce_trades = []
+    except Exception as e:
+        print(f"\n  ⚠️ Bounce scanner error: {e}")
+        bounce_trades = []
 
     # ============================================================
     # NIFTY OPTIONS ANALYSIS (BSM + VRP-Guided)
@@ -2045,6 +2091,10 @@ def main():
                           if k in ('regime', 'kelly', 'drift', 'tail_risk')},
         } for idx, sig in aether_signals.items()} if aether_signals else {},
         'nse_live': nse_live,
+        'bounce_trades': [{'symbol': c['symbol'], 'score': c['score'], 'grade': c['grade'],
+                           'direction': c.get('direction', 'LONG'),
+                           'trade': c['trade'], 'metrics': c['metrics'], 'reasons': c['reasons']}
+                          for c in bounce_trades] if bounce_trades else [],
     }
     fname = f'daily_output/signals_{ds}_v3.json'
     with open(fname, 'w', encoding='utf-8') as fo:

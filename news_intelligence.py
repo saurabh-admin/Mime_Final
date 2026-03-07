@@ -23,6 +23,7 @@ Usage:
 """
 
 import re
+import math
 import json
 import os
 import time
@@ -67,42 +68,62 @@ SECTORS = [
 # ============================================================
 
 RSS_FEEDS = {
-    # --- Global Macro ---
-    'reuters_world': 'https://feeds.reuters.com/Reuters/worldNews',
-    'reuters_business': 'https://feeds.reuters.com/reuters/businessNews',
+    # ── Tier 1: PRIMARY SOURCES (high credibility, weight 2.0) ──
+    # These are direct institutional/exchange feeds — most reliable
+    'investing_markets': 'https://www.investing.com/rss/news_25.rss',       # Stock markets
+    'investing_economy': 'https://www.investing.com/rss/news_14.rss',       # Economy
+    'investing_commodities': 'https://www.investing.com/rss/news_11.rss',   # Commodities
+    'investing_forex': 'https://www.investing.com/rss/news_1.rss',          # Forex/Currency
+    'investing_analysis': 'https://www.investing.com/rss/news_1061.rss',    # Analyst ratings
+    'investing_all': 'https://www.investing.com/rss/news.rss',              # All news
 
-    # --- India-Specific ---
+    # ── Tier 2: INDIA FINANCIAL (credibility weight 1.5) ──
+    'et_default': 'https://economictimes.indiatimes.com/rssfeedsdefault.cms',
     'et_markets': 'https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms',
     'et_economy': 'https://economictimes.indiatimes.com/news/economy/rssfeeds/1373380680.cms',
+    'mc_latest': 'https://www.moneycontrol.com/rss/latestnews.xml',
     'mc_markets': 'https://www.moneycontrol.com/rss/marketreports.xml',
     'mc_business': 'https://www.moneycontrol.com/rss/business.xml',
-    'livemint': 'https://www.livemint.com/rss/markets',
+    'bs_home': 'https://www.business-standard.com/rss/home_page_top_stories.rss',
     'bs_markets': 'https://www.business-standard.com/rss/markets-106.rss',
+    'bs_economy': 'https://www.business-standard.com/rss/economy-102.rss',
 
-    # --- Commodities / Energy ---
-    'reuters_commodities': 'https://feeds.reuters.com/reuters/USVideoBreakingviews',
+    # ── Tier 3: SUPPLEMENTARY (credibility weight 1.0) ──
+    'livemint': 'https://www.livemint.com/rss/markets',
+    'ndtv_business': 'https://feeds.feedburner.com/ndtvprofit-latest',
+    'seekingalpha': 'https://seekingalpha.com/market_currents.xml',
+    'finviz': 'https://finviz.com/news_feed.ashx',
 
-    # --- Global Trade ---
-    'wto_news': 'https://www.wto.org/english/res_e/news_e/news_e.rss',
+    # ── REMOVED (dead/unreliable in 2026): ──
+    # reuters_world/business — discontinued RSS in 2024
+    # reuters_commodities — dead endpoint
+    # wto_news — last update 2023
 }
 
-# Backup: Google News RSS queries for targeted scanning
+# Source credibility tiers (weight multiplier for sentiment scoring)
+SOURCE_CREDIBILITY = {
+    # Tier 1: Institutional / Exchange / Wire services
+    'investing_markets': 2.0, 'investing_economy': 2.0, 'investing_commodities': 2.0,
+    'investing_forex': 2.0, 'investing_analysis': 2.0, 'investing_all': 1.8,
+    # Tier 2: Major Indian financial media
+    'et_default': 1.5, 'et_markets': 1.5, 'et_economy': 1.5,
+    'mc_latest': 1.5, 'mc_markets': 1.5, 'mc_business': 1.5,
+    'bs_home': 1.5, 'bs_markets': 1.5, 'bs_economy': 1.5,
+    # Tier 3: Supplementary
+    'livemint': 1.0, 'ndtv_business': 1.0, 'seekingalpha': 1.2, 'finviz': 1.0,
+    # Google News (mixed quality)
+    'default': 0.8,
+}
+
+# Targeted Google News queries (backup — rate-limited, use with delay)
 GOOGLE_NEWS_QUERIES = {
-    'geopolitical':    'geopolitical+tensions+markets',
+    'india_markets':   'india+stock+market+nifty',
+    'rbi_policy':      'RBI+monetary+policy+rate',
     'trade_war':       'trade+war+tariff+2026',
-    'oil_crisis':      'oil+price+crisis+middle+east',
-    'india_policy':    'india+RBI+policy+markets',
-    'china_economy':   'china+economy+slowdown+stimulus',
-    'us_fed':          'federal+reserve+interest+rate',
-    'steel_trade':     'steel+import+duty+trade',
-    'it_sector':       'technology+sector+layoffs+AI',
-    'pharma_policy':   'pharma+drug+pricing+FDA',
-    'auto_ev':         'electric+vehicle+auto+sector',
-    'banking_npa':     'banking+NPA+credit+growth',
-    'fii_flows':       'FII+FPI+flows+India+selling',
+    'oil_crisis':      'oil+price+crude+OPEC',
+    'fii_flows':       'FII+FPI+flows+India',
     'conflict':        'military+conflict+war+escalation',
-    'sanctions':       'sanctions+trade+restrictions',
-    'supply_chain':    'supply+chain+disruption+shipping',
+    'it_sector':       'india+IT+sector+technology',
     'commodities':     'commodity+prices+metals+oil',
 }
 
@@ -496,7 +517,7 @@ class NewsFetcher:
         articles = []
         try:
             req = Request(url, headers={
-                'User-Agent': 'Mozilla/5.0 (compatible; MIMEBot/1.0)',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                 'Accept': 'application/rss+xml, application/xml, text/xml',
             })
             with urlopen(req, timeout=10) as resp:
@@ -537,6 +558,9 @@ class NewsFetcher:
                     # Strip HTML tags from description
                     desc = re.sub(r'<[^>]+>', ' ', desc)
                     desc = re.sub(r'\s+', ' ', desc).strip()
+                    # Unescape HTML entities (&amp; → &, &quot; → ", etc.)
+                    import html as _html
+                    desc = _html.unescape(desc)
 
                     articles.append({
                         'title': title,
@@ -577,6 +601,7 @@ class NewsFetcher:
             all_articles.extend(articles)
             if articles:
                 print(f"    ✅ {name}: {len(articles)} articles")
+            time.sleep(1.5)  # Rate limit: Google bans rapid-fire RSS queries
 
         # Deduplicate by title similarity
         seen = set()
@@ -768,7 +793,7 @@ class NewsIntelligenceEngine:
 
         # --- Analyze Each Article ---
         sector_data = defaultdict(lambda: {
-            'articles': [], 'sentiments': [],
+            'articles': [], 'sentiments': [], 'weights': [],
             'positive_hits': 0, 'negative_hits': 0,
         })
         global_events = []
@@ -780,7 +805,34 @@ class NewsIntelligenceEngine:
             # Sentiment
             sent = self.sentiment.score_text(text)
             urgency = self.sentiment.classify_urgency(text)
+
+            # Time-weighting: exponential decay by article age
+            # Today's article = weight 1.0, 1 day old = 0.7, 3 days = 0.34
+            recency_weight = 1.0
+            try:
+                pub_date = article.get('date', '')
+                if pub_date:
+                    from email.utils import parsedate_to_datetime
+                    article_dt = parsedate_to_datetime(pub_date)
+                    age_hours = (datetime.now(article_dt.tzinfo) - article_dt).total_seconds() / 3600
+                    # Half-life of 24 hours: 1-day-old article = 50% weight
+                    recency_weight = max(0.1, 2 ** (-age_hours / 24))
+            except Exception:
+                recency_weight = 0.5  # Unknown age = half weight
+
+            # Source credibility weighting
+            source = article.get('source', 'default')
+            credibility = SOURCE_CREDIBILITY.get(source, SOURCE_CREDIBILITY.get('default', 0.8))
+
+            # Combined weight: recency × credibility
+            article_weight = recency_weight * credibility
+            weighted_sent = sent * article_weight
+
             article['sentiment'] = sent
+            article['weighted_sentiment'] = weighted_sent
+            article['weight'] = round(article_weight, 2)
+            article['recency'] = round(recency_weight, 2)
+            article['credibility'] = credibility
             article['urgency'] = urgency
 
             # Sector classification
@@ -790,12 +842,16 @@ class NewsIntelligenceEngine:
             # Global events
             events = self.classifier.detect_global_events(text)
             article['events'] = events
+            # Attach source credibility to each event for quality gating
+            for ev in events:
+                ev['source_credibility'] = credibility
             global_events.extend(events)
 
-            # Aggregate per sector
+            # Aggregate per sector (weighted)
             for sector, info in sectors.items():
                 sector_data[sector]['articles'].append(article)
-                sector_data[sector]['sentiments'].append(sent)
+                sector_data[sector]['sentiments'].append(weighted_sent)
+                sector_data[sector]['weights'].append(article_weight)
                 sector_data[sector]['positive_hits'] += info['positive_hits']
                 sector_data[sector]['negative_hits'] += info['negative_hits']
 
@@ -816,7 +872,7 @@ class NewsIntelligenceEngine:
 
         for sector in SECTORS:
             data = sector_data.get(sector, {
-                'articles': [], 'sentiments': [],
+                'articles': [], 'sentiments': [], 'weights': [],
                 'positive_hits': 0, 'negative_hits': 0,
             })
 
@@ -833,7 +889,9 @@ class NewsIntelligenceEngine:
                 sector_multipliers[sector] = 1.0
                 continue
 
-            avg_sent = sum(data['sentiments']) / len(data['sentiments'])
+            avg_sent = (sum(data['sentiments']) / sum(data['weights'])
+                        if data['weights'] and sum(data['weights']) > 0
+                        else 0.0)
             pos = data['positive_hits']
             neg = data['negative_hits']
 
@@ -889,8 +947,10 @@ class NewsIntelligenceEngine:
             sector_multipliers[sector] = round(risk_mult, 3)
 
         # --- Global Risk Score ---
-        all_sents = [a['sentiment'] for a in articles]
-        global_sentiment = sum(all_sents) / len(all_sents) if all_sents else 0
+        all_weighted = [a.get('weighted_sentiment', a['sentiment']) for a in articles]
+        all_weights = [a.get('weight', 1.0) for a in articles]
+        global_sentiment = (sum(all_weighted) / sum(all_weights)
+                           if all_weights and sum(all_weights) > 0 else 0)
 
         # Count critical events
         critical_events = [e for e in global_events if abs(e['impact']) >= 0.25]
@@ -924,6 +984,18 @@ class NewsIntelligenceEngine:
 
         # Count UNIQUE event types (not raw article hits)
         unique_events = list({e['event'] for e in global_events})
+
+        # Credibility gate: only keep events where average source credibility > 1.2
+        # This prevents random blog mentions of "tariff" from triggering TRADE_WAR
+        credible_events = []
+        for ev_name in unique_events:
+            matching = [e for e in global_events if e['event'] == ev_name]
+            avg_cred = (sum(e.get('source_credibility', 0.8) for e in matching) /
+                        len(matching)) if matching else 0
+            if avg_cred >= 1.2 or len(matching) >= 5:
+                # Accept if credible sources OR overwhelming volume (5+ articles)
+                credible_events.append(ev_name)
+        unique_events = credible_events
         unique_critical = [ev for ev in unique_events
                           if abs(GLOBAL_EVENTS.get(ev, {}).get('impact', 0)) >= 0.25]
         unique_high = [ev for ev in unique_events
@@ -1021,7 +1093,7 @@ class NewsIntelligenceEngine:
             base_impact = abs(ev_cfg.get('impact', 0.10))
             # Frequency multiplier: more articles mentioning = higher conviction
             freq = min(event_article_count.get(ev_name, 1), 100)
-            freq_mult = min(2.0, 1.0 + (freq / 50))  # Cap at 2x
+            freq_mult = min(3.0, 1.0 + math.log1p(freq))  # log1p: 1→1.7, 5→2.8, 20→3.0
             intensity = base_impact * freq_mult
 
             for ch in mapped_channels:
@@ -1263,12 +1335,13 @@ class NewsIntelligenceEngine:
 # INTEGRATION HELPER
 # ============================================================
 
-def integrate_with_macroguard(news_report, macroguard_result):
+def integrate_with_macroguard(news_report, macroguard_result, sector=None):
     """
     Combine MacroGuard gate results with News Intelligence.
 
     news_report: from NewsIntelligenceEngine.run()
     macroguard_result: (mult, gates) from MacroGuard.get_multiplier()
+    sector: if provided, uses sector-specific news multiplier (not just global)
 
     Returns: adjusted_mult, combined_gates
     """
@@ -1286,15 +1359,26 @@ def integrate_with_macroguard(news_report, macroguard_result):
     else:
         global_news_mult = 1.00
 
+    # Per-sector news multiplier (more precise than global)
+    sector_news_mult = news_mults.get(sector, global_news_mult) if sector else global_news_mult
+
+    # Use the worse of global and sector-specific
+    effective_news_mult = min(global_news_mult, sector_news_mult)
+
     # Add news gates
     combined_gates = dict(macro_gates)
     combined_gates['news_global'] = {
         'm': global_news_mult,
         'd': f"Global risk: {global_risk:+.3f}",
     }
+    if sector and sector in news_mults:
+        combined_gates['news_sector'] = {
+            'm': sector_news_mult,
+            'd': f"{sector} news mult: {sector_news_mult:.3f}",
+        }
 
-    # Final: MacroGuard × global_news_mult
-    final_mult = max(0.10, macro_mult * global_news_mult)
+    # Final: min(MacroGuard, effective_news) — no stacking
+    final_mult = max(0.10, min(macro_mult, effective_news_mult))
 
     return final_mult, combined_gates
 
